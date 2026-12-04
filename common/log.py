@@ -7,6 +7,14 @@ from datetime import datetime
 if os.name == "nt":  # turn on colour support in Windows terminals
     os.system("")
 
+# LLM text can contain characters the Windows console code page cannot print (for example a
+# narrow no-break space). Print everything as UTF-8 and never let a strange character crash an agent.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 COLORS = {
     "broker": "\033[95m",       # magenta
     "telematics": "\033[96m",   # cyan
@@ -27,6 +35,10 @@ def now():
 def say(who, color, text):
     """Print one line like:  12:01:05 [Broker] published EVT-001"""
     c = COLORS.get(color, "")
+    line = "%s%s [%s]%s %s" % (c, now(), who, RESET, text)
     with _lock:
-        print("%s%s [%s]%s %s" % (c, now(), who, RESET, text))
+        try:
+            print(line)
+        except UnicodeEncodeError:
+            print(line.encode("ascii", "replace").decode("ascii"))
         sys.stdout.flush()

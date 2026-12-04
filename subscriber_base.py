@@ -36,6 +36,13 @@ TOOL_PHRASES = {
     "flag_trip_for_review": "flag the trip for a safety review",
     "send_sms": "send the renter an SMS",
 }
+# Words that show an action already mentions a tool, so it is not repeated.
+TOOL_WORDS = {
+    "book_workshop": ("workshop", "service", "inspection"), "ground_vehicle": ("off the road", "ground"),
+    "send_roadside_assistance": ("roadside",), "contact_driver": ("call", "contact"),
+    "find_fuel_station": ("fuel",), "arrange_replacement": ("replacement",),
+    "flag_trip_for_review": ("review", "flag"), "send_sms": ("sms", "message"),
+}
 
 
 class SubscriberAgent:
@@ -112,13 +119,19 @@ class SubscriberAgent:
             if late and not data.get("replayed"):
                 self.log("note: %s (seq %d) arrived after a newer event" % (event_id, seq), "grey")
             # Acknowledge at once and think in the background, so the broker is never kept waiting.
-            threading.Thread(target=self.process, args=(data,), daemon=True).start()
+            threading.Thread(target=self.safe_process, args=(data,), daemon=True).start()
             return {"status": "received", "event_id": event_id, "seq": seq}
         if op == "status":
             with self.lock:
                 count = self.db.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
             return {"agent": self.name, "topics": self.topics, "events_in_memory": count}
         return {"status": "error", "reason": "unknown operation %s" % op}
+
+    def safe_process(self, data):
+        try:
+            self.process(data)
+        except Exception as exc:  # one bad event must not stop the agent
+            self.log("could not finish %s: %s" % ((data.get("event") or {}).get("event_id"), exc), "error")
 
     def process(self, data):
         event, severity = data["event"], data.get("severity", "low")
@@ -203,10 +216,12 @@ class SubscriberAgent:
     def enforce_required_tools(self, event, severity, history, decision):
         """Guardrail on actions: some events must lead to a real tool call, whatever the LLM said."""
         have = {c["tool"] for c in decision["tool_calls"]}
+        added = []
         for tool, args in self.required_tools_fn(event, severity, history, decision):
             if tool not in have:
                 decision["tool_calls"].append({"tool": tool, "args": args})
                 have.add(tool)
+                added.append(tool)
                 if decision["decided_by"] != "rules":
                     self.log("  guardrail: added required tool %s" % tool, "grey")
                     if "guardrail" not in decision["decided_by"]:
@@ -225,6 +240,12 @@ class SubscriberAgent:
             decision["action"] = text[0].upper() + text[1:]
         elif tool_like:
             decision["action"] = action.replace("_", " ").capitalize()
+        elif added and decision["decided_by"] != "rules":
+            low = action.lower()
+            extra = [TOOL_PHRASES.get(t, t.replace("_", " ")) for t in added
+                     if not any(w in low for w in TOOL_WORDS.get(t, ()))]
+            if extra:
+                decision["action"] = "%s; also %s" % (action.rstrip("."), " and ".join(extra))
         return decision
 
     def publish_action(self, event, severity, decision):
