@@ -102,3 +102,4 @@ Broker 8000, Maintenance 8001, Dispatch 8002, Customer 8003. If a port is busy, 
 * Everything runs on one machine over HTTP; the broker is a single point of failure.
 * The A2A wire format is implemented directly with the standard library (A2A protocol version 0.3 style)
   rather than with the official SDK, to keep the project dependency-free.
+  ----
