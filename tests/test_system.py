@@ -1,9 +1,10 @@
 """
 Automatic end-to-end test of the whole system (about 30 seconds).
 
-It starts the broker and the three subscribers in a temporary folder, publishes all the
-sample events, then checks every feature: routing, smart routing, duplicate protection,
-access control, memory, actions and replay after an agent goes offline.
+It starts the broker and the three subscribers in a temporary folder, publishes the sample
+events, then checks every feature: routing, smart routing, duplicate protection, agent keys
+and access control, tools, memory, ordering, published decisions and replay after an agent
+goes offline.
 
 Run from the project folder:   python tests/test_system.py
 Add --llm to use your Groq key instead of the built-in rules.
@@ -25,7 +26,8 @@ if "--llm" not in sys.argv:
     ENV["FLEET_RULES_ONLY"] = "1"
 os.environ.update(ENV)
 
-from config import BROKER_URL, PUBLISHER_ID  # noqa: E402
+from config import AGENT_KEYS, AGENTS, BROKER_URL, FLEET_DB, HOST, PUBLISHER_ID  # noqa: E402
+import sqlite3  # noqa: E402
 from common import a2a  # noqa: E402
 
 SAMPLES = json.load(open(os.path.join(ROOT, "events", "sample_events.json"), encoding="utf-8"))
@@ -56,7 +58,13 @@ def check(label, ok):
 
 def publish(sample):
     return a2a.send_message(BROKER_URL, {"operation": "publish", "agent_id": PUBLISHER_ID,
-                                         "topic": sample["topic"], "event": sample["event"]})
+                                         "topic": sample["topic"], "event": sample["event"]},
+                            api_key=AGENT_KEYS[PUBLISHER_ID])
+
+
+def backoffice(sql):
+    with sqlite3.connect(str(FLEET_DB)) as c:
+        return c.execute(sql).fetchall()
 
 
 def wait_for_subscriptions(n, seconds=20):
@@ -77,6 +85,7 @@ try:
     for agent in ("maintenance_agent", "dispatch_agent", "customer_agent"):
         start(agent)
     check("all 6 subscriptions registered over A2A", wait_for_subscriptions(6))
+    time.sleep(1)
 
     card = a2a.get_agent_card(BROKER_URL)
     check("broker publishes an A2A Agent Card", card.get("name") == "PubSub Broker Agent")
@@ -98,6 +107,12 @@ try:
     denied = a2a.send_message(BROKER_URL, {"operation": "publish", "agent_id": "marketing_agent",
                                            "topic": "fleet.safety", "event": {"event_id": "FAKE-1"}})
     check("unauthorised publish is denied", denied["status"] == "denied")
+    spoof = a2a.send_message(BROKER_URL, {"operation": "publish", "agent_id": PUBLISHER_ID, "topic": "fleet.safety",
+                                          "event": {"event_id": "SPOOF-1"}}, api_key="guessed-key")
+    check("an agent pretending to be the publisher is denied", spoof["status"] == "denied")
+    fake = a2a.send_message("http://%s:%d" % (HOST, AGENTS["dispatch_agent"]["port"]),
+                            {"operation": "deliver_event", "event": {"event_id": "FAKE-2"}})
+    check("a fake delivery that skips the broker is rejected", fake["status"] == "denied")
 
     st = state()
     actions = [json.loads(e["payload"]) for e in st["events"] if e["topic"] == "fleet.actions"]
@@ -105,6 +120,13 @@ try:
     repeat = [a for a in actions if a["in_reply_to"] == "EVT-005" and a["agent"] == "Dispatch Agent"]
     check("dispatch remembers the earlier overspeed (memory)", bool(repeat) and "Repeat" in repeat[0]["action"]
           if ENV.get("FLEET_RULES_ONLY") else bool(repeat))
+
+    bookings = backoffice("SELECT vehicle_id, urgency FROM workshop_bookings")
+    check("maintenance used its tool to book an urgent workshop slot", ("V-101", "urgent") in bookings)
+    sms = backoffice("SELECT customer FROM sms_outbox")
+    check("customer agent sent SMS messages through its tool", len(sms) >= 2)
+    seqs = [e["seq"] for e in sorted(st["events"], key=lambda e: e["seq"]) if e["topic"] != "fleet.actions"]
+    check("events carry increasing sequence numbers", seqs == sorted(seqs) and len(set(seqs)) == len(seqs))
 
     print("Stopping the Customer Notification Agent to test replay...")
     stop("customer_agent")

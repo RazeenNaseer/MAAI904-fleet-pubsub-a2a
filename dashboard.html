@@ -48,19 +48,20 @@
     <h2>Demo controls</h2>
     <button class="btn lo" onclick="sendSample(0, this)">1 · Service due</button><button class="btn md" onclick="sendSample(1, this)">2 · Low fuel</button><button class="btn hi" onclick="sendSample(2, this)">3 · Overspeed 128</button><button class="btn hi" onclick="sendSample(3, this)">4 · Engine 118 °C</button><button class="btn hi" onclick="sendSample(4, this)">5 · Same car speeds again</button><button class="btn md" onclick="sendSample(5, this)">6 · Duplicate of 2</button><button class="btn md" onclick="sendSample(6, this)">7 · Harsh braking</button><button class="btn hi" onclick="sendSample(7, this)">8 · Tyre 19 psi</button><button class="btn hi" onclick="sendSample(8, this)">9 · Engine 121 °C</button>
     <button class="btn bad" onclick="attack(this)">Unauthorised agent attack</button>
-    <div id="result">Each button makes the Telematics Agent publish one event to the broker over A2A (message/send).</div>
+    <div id="result">Each button makes the Telematics Agent publish one event to the broker as an A2A message.</div>
   </div>
   <div class="stats">
     <div class="stat"><b id="s-events">0</b><span>vehicle events published</span></div>
     <div class="stat"><b id="s-high">0</b><span>high severity (smart-routed to fleet.priority)</span></div>
     <div class="stat"><b id="s-deliv">0</b><span>A2A deliveries to subscribers</span></div>
     <div class="stat"><b id="s-actions">0</b><span>decisions published by agents</span></div>
+    <div class="stat"><b id="s-tools">0</b><span>tool calls made by agents</span></div>
     <div class="stat"><b id="s-blocked">0</b><span>duplicates / access denials blocked</span></div>
   </div>
   <div class="panel">
     <h2>Event stream</h2>
     <div class="scroll"><table>
-      <thead><tr><th>Time</th><th>Event</th><th>Vehicle</th><th>Severity</th><th>Routed to</th><th>Delivered to</th></tr></thead>
+      <thead><tr><th>Seq</th><th>Time</th><th>Event</th><th>Vehicle</th><th>Severity</th><th>Routed to</th><th>Delivered to</th></tr></thead>
       <tbody id="events"></tbody>
     </table></div>
   </div>
@@ -73,32 +74,32 @@
     <div class="scroll" id="actions"></div>
   </div>
   <div class="panel">
+    <h2>Tools used by the agents</h2>
+    <div class="scroll" id="tools"></div>
+  </div>
+  <div class="panel" style="grid-column:1 / -1">
     <h2>Broker audit log</h2>
     <div class="scroll" id="audit"></div>
   </div>
 </main>
 <script>
-const SAMPLES = [{"label": "Routine service due (low -> Maintenance only)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-001", "event_type": "SERVICE_DUE", "vehicle_id": "V-101", "vehicle": "Toyota Hiace", "km_overdue": 300, "customer": "Mr. Ahmed"}}, {"label": "Low fuel (medium -> Dispatch only)", "topic": "fleet.fuel", "event": {"event_id": "EVT-002", "event_type": "LOW_FUEL", "vehicle_id": "V-205", "vehicle": "Nissan Patrol", "fuel_percent": 12, "location": "Sheikh Zayed Road, Dubai", "customer": "Ms. Fatima"}}, {"label": "Severe overspeeding (high -> smart routing to fleet.priority, all 3 agents)", "topic": "fleet.safety", "event": {"event_id": "EVT-003", "event_type": "OVERSPEED", "vehicle_id": "V-310", "vehicle": "Toyota Camry", "speed_kmh": 128, "speed_limit_kmh": 80, "location": "Al Khail Road, Dubai", "customer": "Mr. John"}}, {"label": "Engine overheating (high -> all 3 agents)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-004", "event_type": "ENGINE_WARNING", "vehicle_id": "V-101", "vehicle": "Toyota Hiace", "engine_temp_c": 118, "warning_code": "P0217", "customer": "Mr. Ahmed"}}, {"label": "Same driver overspeeds again (memory: agents remember EVT-003)", "topic": "fleet.safety", "event": {"event_id": "EVT-005", "event_type": "OVERSPEED", "vehicle_id": "V-310", "vehicle": "Toyota Camry", "speed_kmh": 125, "speed_limit_kmh": 80, "location": "Emirates Road, Dubai", "customer": "Mr. John"}}, {"label": "DUPLICATE of EVT-002 (broker ignores it)", "topic": "fleet.fuel", "event": {"event_id": "EVT-002", "event_type": "LOW_FUEL", "vehicle_id": "V-205", "vehicle": "Nissan Patrol", "fuel_percent": 12, "location": "Sheikh Zayed Road, Dubai", "customer": "Ms. Fatima"}}, {"label": "Harsh braking (medium -> Dispatch only)", "topic": "fleet.safety", "event": {"event_id": "EVT-007", "event_type": "HARSH_BRAKING", "vehicle_id": "V-412", "vehicle": "Kia Sportage", "deceleration_g": 0.7, "customer": "Ms. Priya"}}, {"label": "Dangerously low tyre pressure (high -> all 3 agents)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-008", "event_type": "LOW_TYRE_PRESSURE", "vehicle_id": "V-205", "vehicle": "Nissan Patrol", "tyre_pressure_psi": 19, "tyre": "front left", "customer": "Ms. Fatima"}}, {"label": "Engine warning while the Customer Agent is offline (replay demo)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-009", "event_type": "ENGINE_WARNING", "vehicle_id": "V-412", "vehicle": "Kia Sportage", "engine_temp_c": 121, "warning_code": "P0217", "customer": "Ms. Priya"}}];
-async function a2a(data) {
-  const r = await fetch("/", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({jsonrpc:"2.0", id: crypto.randomUUID(), method:"message/send", params:{message:{kind:"message", role:"user", messageId: crypto.randomUUID(), parts:[{kind:"data", data}]}}})});
-  const j = await r.json(); return j.result ? j.result.parts[0].data : {status:"error", reason: j.error && j.error.message};
+async function post(path, body) {
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body || {})});
+  return r.json();
 }
 function say(t) { document.getElementById("result").textContent = t; }
 async function sendSample(i, b) {
-  const s = SAMPLES[i]; b.disabled = true; say("Publishing " + s.event.event_id + " on " + s.topic + "…");
-  const ev = Object.assign({timestamp: new Date().toISOString().slice(0,19)}, s.event);
-  const r = await a2a({operation:"publish", agent_id:"telematics_agent", topic:s.topic, event:ev});
+  b.disabled = true; say("Telematics Agent is publishing sample " + (i + 1) + " over A2A…");
+  const r = await post("/api/demo/publish", {index: i});
   b.disabled = false;
-  if (r.status === "published") say(r.event_id + ": severity " + r.severity.toUpperCase() + " (" + r.severity_reason + ") → routed to " + r.routed_to.join(" + ") + " → delivered to " + (r.recipients.join(", ") || "nobody"));
-  else say(s.event.event_id + ": " + r.status + (r.reason ? " – " + r.reason : " – the broker already has this event"));
+  if (r.status === "published") say(r.event_id + " (seq " + r.seq + "): severity " + r.severity.toUpperCase() + " (" + r.severity_reason + ") → routed to " + r.routed_to.join(" + ") + " → delivered to " + (r.recipients.join(", ") || "nobody"));
+  else say((r.event_id || "event") + ": " + r.status + (r.reason ? " – " + r.reason : " – the broker already has this event"));
   refresh();
 }
 async function attack(b) {
-  b.disabled = true;
-  const x = await a2a({operation:"subscribe", agent_id:"marketing_agent", topic:"fleet.priority", callback_url:"http://127.0.0.1:8009"});
-  const y = await a2a({operation:"publish", agent_id:"marketing_agent", topic:"fleet.safety", event:{event_id:"FAKE-" + Date.now(), event_type:"OVERSPEED", vehicle_id:"V-999"}});
-  const z = await a2a({operation:"publish", agent_id:"marketing_agent", topic:"fleet.priority", event:{event_id:"FAKE-P-" + Date.now(), event_type:"ENGINE_WARNING", vehicle_id:"V-999"}});
-  b.disabled = false; say("Marketing agent: subscribe " + x.status + ", fake publish " + y.status + ", publish to fleet.priority " + z.status + " (see the audit log)."); refresh();
+  b.disabled = true; say("An unknown agent is trying to get in…");
+  const r = await post("/api/demo/attack");
+  b.disabled = false; say("Marketing agent: " + r.map(x => x.attempt + " → " + x.status).join(" | ")); refresh();
 }
 </script>
 <script>
@@ -120,7 +121,7 @@ async function refresh() {
   document.getElementById("events").innerHTML = vehicleEvents.map(e => {
     const p = JSON.parse(e.payload);
     const d = (delivered[e.event_id] || []).map(x => esc(x.agent_id.replace("_agent","")) + (x.status === "delivered" ? " &#10003;" : " (" + esc(x.status) + ")")).join("<br>");
-    return `<tr><td class="muted">${esc(e.received_at.slice(11))}</td>
+    return `<tr><td class="muted">${esc(e.seq)}</td><td class="muted">${esc(e.received_at.slice(11))}</td>
       <td><b>${esc(e.event_id)}</b><br><span class="muted">${esc(p.event_type)}</span></td>
       <td>${esc(p.vehicle_id)}</td>
       <td><span class="sev ${esc(e.severity)}">${esc(e.severity).toUpperCase()}</span><br><span class="muted">${esc(e.severity_source)}: ${esc(e.severity_reason)}</span></td>
@@ -136,9 +137,13 @@ async function refresh() {
 
   document.getElementById("actions").innerHTML = actions.map(a => {
     const p = JSON.parse(a.payload);
-    return `<div class="action"><b>${esc(p.agent)}</b> <span class="muted">on ${esc(p.in_reply_to)} / ${esc(p.vehicle_id)} (${esc(p.decided_by)})</span><br>${esc(p.action)}${p.message ? `<br><span class="muted">${esc(p.message)}</span>` : ""}</div>`;
+    return `<div class="action"><b>${esc(p.agent)}</b> <span class="muted">on ${esc(p.in_reply_to)} / ${esc(p.vehicle_id)} (${esc(p.decided_by)})</span><br>${esc(p.action)}${p.message ? `<br><span class="muted">${esc(p.message)}</span>` : ""}${(p.tools_used || []).length ? `<br><span class="muted">tools: ${p.tools_used.map(t => esc(t.tool)).join(", ")}</span>` : ""}</div>`;
   }).join("") || '<span class="muted">No decisions yet</span>';
 
+  document.getElementById("s-tools").textContent = st.tools.length;
+  document.getElementById("tools").innerHTML = st.tools.map(t =>
+    `<div class="audit"><span class="muted">${esc(t.ts.slice(11))}</span> <b>${esc(t.agent.replace("_agent",""))}</b> <span class="topic">${esc(t.tool)}</span> <span class="muted">${esc(t.event_id)}</span><br>${esc(t.result)}</div>`).join("")
+    || '<span class="muted">No tool calls yet</span>';
   document.getElementById("audit").innerHTML = st.audit.map(a =>
     `<div class="audit"><span class="muted">${esc(a.ts.slice(11))}</span> <span class="k-${esc(a.kind)}">${esc(a.kind)}</span> ${esc(a.detail)}</div>`).join("");
 }

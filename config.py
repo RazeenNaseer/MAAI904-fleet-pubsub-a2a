@@ -48,6 +48,35 @@ AGENTS = {
 }
 
 PUBLISHER_ID = "telematics_agent"
+BROKER_ID = "broker"
+
+# Each agent's own API key. The agent sends it in the X-API-Key header of every A2A request
+# and the broker checks it belongs to the agent_id written in the message, so one agent cannot
+# pretend to be another. The defaults are for the local demo only; set FLEET_KEY_<AGENT_ID>
+# environment variables (or lines in .env) to use your own.
+_DEFAULT_KEYS = {
+    BROKER_ID: "demo-key-broker-4f1c",
+    PUBLISHER_ID: "demo-key-telematics-9a2e",
+    "maintenance_agent": "demo-key-maintenance-31bd",
+    "dispatch_agent": "demo-key-dispatch-c7e0",
+    "customer_agent": "demo-key-customer-58aa",
+}
+
+
+def _load_env_file():
+    """Read KEY=VALUE lines from .env so keys can be set without exporting them by hand."""
+    env_path = ROOT / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+_load_env_file()
+AGENT_KEYS = {aid: os.environ.get("FLEET_KEY_" + aid.upper(), key) for aid, key in _DEFAULT_KEYS.items()}
 
 # Access control: who may SUBSCRIBE to a topic (topics not listed are open to any agent).
 SUBSCRIBE_ACL = {
@@ -66,3 +95,6 @@ PUBLISH_ACL = {
 
 # How many times the broker retries a delivery before marking it failed.
 DELIVERY_ATTEMPTS = 3
+
+# Shared "back office" database the agents' tools work on (vehicles, rentals, bookings, SMS outbox).
+FLEET_DB = DATA_DIR / "fleet_backoffice.db"

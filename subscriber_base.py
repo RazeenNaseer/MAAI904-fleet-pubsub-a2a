@@ -4,10 +4,14 @@ Shared code for the three subscriber agents.
 Each subscriber is an A2A agent that:
   1. starts its own A2A server and publishes its Agent Card
   2. subscribes to its topics by sending A2A messages to the broker
-  3. asks the broker to replay anything it missed while offline
-  4. for every delivered event: skips duplicates, reads its memory of that vehicle,
-     asks the LLM (or its rules) what to do, saves the decision to memory, and
-     publishes the decision back to the broker on the fleet.actions topic
+  3. asks the broker to replay anything it missed while it was offline
+  4. for every delivered event:
+       - checks the delivery really came from the broker (broker API key)
+       - skips duplicates and notices events that arrive out of order
+       - reads its memory of that vehicle and looks the vehicle and rental up (lookup tools)
+       - asks the LLM (or its rules) what to do, and which of its tools to call
+       - action guardrail: rules check the LLM's plan and add any tool call it must not skip
+       - runs the tools, saves the decision to memory and publishes it on fleet.actions
 """
 import json
 import sqlite3
@@ -15,38 +19,42 @@ import threading
 import time
 from datetime import datetime
 
-from config import ACTIONS_TOPIC, AGENTS, BROKER_URL, DATA_DIR, HOST
-from common import a2a
+from config import ACTIONS_TOPIC, AGENT_KEYS, AGENTS, BROKER_ID, BROKER_URL, DATA_DIR, HOST
+from common import a2a, fleet_tools
 from common.llm import ask_llm_json, mode_label
 from common.log import say
 
 
 class SubscriberAgent:
-    def __init__(self, agent_id, color, role, rules_fn, own_event_types=None):
+    def __init__(self, agent_id, color, role, rules_fn, required_tools_fn, own_event_types=None):
         cfg = AGENTS[agent_id]
         self.agent_id = agent_id
+        self.key = AGENT_KEYS[agent_id]
         self.name = cfg["name"]
         self.port = cfg["port"]
         self.topics = cfg["topics"]
         self.url = "http://%s:%d" % (HOST, self.port)
         self.color = color
-        self.role = role            # plain-English job description used in the LLM prompt
-        self.rules_fn = rules_fn    # fallback: rules_fn(event, severity, history) -> dict
-        # Event types this agent is always responsible for (None = every event it receives).
-        self.own_event_types = own_event_types
+        self.role = role                            # job description used in the LLM prompt
+        self.rules_fn = rules_fn                    # fallback: rules_fn(event, severity, history) -> dict
+        self.required_tools_fn = required_tools_fn  # guardrail: tool calls this event must include
+        self.own_event_types = own_event_types      # event types that are always this agent's job
+        self.tools = fleet_tools.TOOLS_BY_AGENT[agent_id]
         self.lock = threading.Lock()
+        self.last_seq = 0
         self.db = sqlite3.connect(str(DATA_DIR / ("%s_memory.db" % agent_id)), check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS memory (
             event_id TEXT PRIMARY KEY, vehicle_id TEXT, event_type TEXT, severity TEXT,
             action TEXT, message TEXT, decided_by TEXT, ts TEXT)""")
         self.db.commit()
+        fleet_tools.init_backoffice()
 
     def log(self, text, color=None):
         say(self.name, color or self.color, text)
 
     # ----------------------------------------------------------------- memory
     def already_seen(self, event_id):
-        """Reserve the event_id. Returns True if it was processed before (duplicate)."""
+        """Reserve the event_id. Returns True if it was handled before (duplicate)."""
         with self.lock:
             try:
                 self.db.execute("INSERT INTO memory (event_id, ts) VALUES (?, ?)",
@@ -73,17 +81,26 @@ class SubscriberAgent:
             self.db.commit()
 
     # ----------------------------------------------------------------- A2A handler
-    def handle(self, data):
+    def handle(self, data, caller_key):
         op = data.get("operation")
         if op == "deliver_event":
+            if caller_key != AGENT_KEYS[BROKER_ID]:
+                self.log("rejected a delivery that did not come from the broker", "error")
+                return {"status": "denied", "reason": "only the broker may deliver events"}
             event = data.get("event") or {}
             event_id = event.get("event_id", "?")
             if self.already_seen(event_id):
                 self.log("duplicate %s skipped (already handled)" % event_id, "grey")
                 return {"status": "duplicate_ignored"}
-            # Acknowledge at once; think in the background (asynchronous Pub/Sub delivery).
+            seq = int(data.get("seq") or 0)
+            with self.lock:
+                late = seq and seq < self.last_seq
+                self.last_seq = max(self.last_seq, seq)
+            if late and not data.get("replayed"):
+                self.log("note: %s (seq %d) arrived after a newer event" % (event_id, seq), "grey")
+            # Acknowledge at once and think in the background, so the broker is never kept waiting.
             threading.Thread(target=self.process, args=(data,), daemon=True).start()
-            return {"status": "received", "event_id": event_id}
+            return {"status": "received", "event_id": event_id, "seq": seq}
         if op == "status":
             with self.lock:
                 count = self.db.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
@@ -94,52 +111,73 @@ class SubscriberAgent:
         event, severity = data["event"], data.get("severity", "low")
         vehicle = event.get("vehicle_id", "?")
         tag = " (replayed)" if data.get("replayed") else ""
-        self.log("received %s %s for %s via %s, severity %s%s" % (
+        self.log("received %s %s for %s via %s, severity %s, seq %s%s" % (
             event.get("event_id"), event.get("event_type"), vehicle,
-            ", ".join(data.get("matched_topics", [data.get("topic")])), severity.upper(), tag))
+            ", ".join(data.get("matched_topics", [data.get("topic")])), severity.upper(), data.get("seq"), tag))
 
         history = self.vehicle_history(vehicle, event.get("event_id"))
         if history:
             self.log("  memory: %d earlier record(s) for %s" % (len(history), vehicle), "grey")
+        context = {"vehicle": fleet_tools.lookup_vehicle(vehicle), "rental": fleet_tools.lookup_rental(vehicle)}
 
-        decision = self.decide(event, severity, data.get("severity_reason", ""), history)
+        decision = self.decide(event, severity, data.get("severity_reason", ""), history, context)
         self.log("  DECISION (%s): %s" % (decision["decided_by"], decision["action"]))
+        results = []
+        for call in decision.get("tool_calls", []):
+            result = fleet_tools.run_tool(self.agent_id, event, call["tool"], call.get("args"))
+            if result is not None:
+                results.append({"tool": call["tool"], "result": result})
+                self.log("  tool %s -> %s" % (call["tool"], result))
+        decision["tool_results"] = results
         if decision.get("message"):
             self.log("  message: %s" % decision["message"])
         self.remember(event, severity, decision)
         self.publish_action(event, severity, decision)
 
-    def decide(self, event, severity, severity_reason, history):
+    # ----------------------------------------------------------------- deciding
+    def decide(self, event, severity, severity_reason, history, context):
+        tool_list = "\n".join("- %s: %s" % (n, d) for n, d in self.tools.items())
         system = (
-            "You are the %s in a vehicle rental company's fleet monitoring system. %s "
-            "You receive one telematics event plus your memory of earlier events for the same vehicle. "
-            "Decide ONE concrete action that is your job. Write the action as a short plain-English sentence "
-            "starting with a verb, without underscores (for example 'Book a routine service this week'). "
-            "If the event is not your responsibility, the action is 'No action needed' and the message says why. "
-            "If your memory shows the same kind of event for this vehicle before, say so and escalate. "
-            "Reply only with JSON: {\"action\": \"...\", \"message\": \"one or two sentences "
-            "(for the customer agent: the message to send the customer)\", \"priority\": \"low|medium|high\"}"
-        ) % (self.name, self.role)
+            "You are the %s in a vehicle rental company's fleet monitoring system. %s\n"
+            "You get one telematics event, what the back office knows about the vehicle and its rental, "
+            "and your memory of earlier events for the same vehicle. Decide ONE concrete action that is your "
+            "job and call the tools you need to carry it out. Your tools:\n%s\n"
+            "Write the action as a short plain sentence starting with a verb, without underscores. "
+            "If the event is not your job, the action is 'No action needed', tool_calls is empty and the "
+            "message says why. If memory shows the same kind of event for this vehicle before, say so and "
+            "escalate. Reply only with JSON: {\"action\": \"...\", \"message\": \"one or two sentences "
+            "(for the customer agent: the SMS text)\", \"priority\": \"low|medium|high\", "
+            "\"tool_calls\": [{\"tool\": \"name\", \"args\": {...}}]}"
+        ) % (self.name, self.role, tool_list)
         user = json.dumps({"event": event, "severity": severity, "severity_reason": severity_reason,
-                           "memory_for_this_vehicle": history}, indent=1)
+                           "back_office": context, "memory_for_this_vehicle": history}, indent=1)
         answer = ask_llm_json(system, user)
         if answer and answer.get("action"):
             decision = {"action": str(answer["action"]), "message": str(answer.get("message", "")),
-                        "priority": str(answer.get("priority", severity)), "decided_by": "groq"}
+                        "priority": str(answer.get("priority", severity)), "decided_by": "groq",
+                        "tool_calls": self._clean_calls(answer.get("tool_calls"))}
             problem = self.check_action(event, severity, decision["action"])
-            if not problem:
-                return decision
-            # Action guardrail: the LLM's action is not acceptable, so the agent's rules decide.
-            self.log("  action check: LLM said '%s' (%s); using rules instead" % (decision["action"], problem), "grey")
-            result = self.rules_fn(event, severity, history)
-            result["decided_by"] = "groq + action check"
-            return result
-        result = self.rules_fn(event, severity, history)
-        result["decided_by"] = "rules"
-        return result
+            if problem:
+                self.log("  action check: LLM said '%s' (%s); using rules instead" % (decision["action"], problem),
+                         "grey")
+                decision = self.rules_fn(event, severity, history, context)
+                decision["decided_by"] = "groq + action check"
+        else:
+            decision = self.rules_fn(event, severity, history, context)
+            decision["decided_by"] = "rules"
+        decision.setdefault("tool_calls", [])
+        return self.enforce_required_tools(event, severity, history, decision)
+
+    def _clean_calls(self, calls):
+        """Keep only well-formed calls to tools this agent is allowed to use."""
+        out = []
+        for c in calls if isinstance(calls, list) else []:
+            if isinstance(c, dict) and c.get("tool") in self.tools:
+                out.append({"tool": c["tool"], "args": c.get("args") if isinstance(c.get("args"), dict) else {}})
+        return out
 
     def check_action(self, event, severity, action):
-        """Rule checks on the LLM's action (the action guardrail). Returns a reason, or None if fine."""
+        """Rule checks on the LLM's action. Returns a reason, or None if the action is fine."""
         text = action.lower()
         mine = self.own_event_types is None or event.get("event_type") in self.own_event_types
         if mine and ("no action" in text or text.startswith("none")):
@@ -147,6 +185,19 @@ class SubscriberAgent:
         if severity == "high" and "routine" in text:
             return "a routine action is too weak for a HIGH-severity event"
         return None
+
+    def enforce_required_tools(self, event, severity, history, decision):
+        """Guardrail on actions: some events must lead to a real tool call, whatever the LLM said."""
+        have = {c["tool"] for c in decision["tool_calls"]}
+        for tool, args in self.required_tools_fn(event, severity, history, decision):
+            if tool not in have:
+                decision["tool_calls"].append({"tool": tool, "args": args})
+                have.add(tool)
+                if decision["decided_by"] != "rules":
+                    self.log("  guardrail: added required tool %s" % tool, "grey")
+                    if "guardrail" not in decision["decided_by"]:
+                        decision["decided_by"] += " + guardrail"
+        return decision
 
     def publish_action(self, event, severity, decision):
         """Subscribers are publishers too: the decision goes back to the broker."""
@@ -157,12 +208,13 @@ class SubscriberAgent:
             "agent": self.name,
             "action": decision["action"],
             "message": decision.get("message", ""),
+            "tools_used": decision.get("tool_results", []),
             "severity": severity,
             "decided_by": decision["decided_by"],
         }
         try:
             a2a.send_message(BROKER_URL, {"operation": "publish", "agent_id": self.agent_id,
-                                          "topic": ACTIONS_TOPIC, "event": action_event})
+                                          "topic": ACTIONS_TOPIC, "event": action_event}, api_key=self.key)
         except Exception as exc:
             self.log("could not publish action: %s" % exc, "error")
 
@@ -181,9 +233,9 @@ class SubscriberAgent:
         self.log("found '%s' via its Agent Card" % card["name"])
         for topic in self.topics:
             reply = a2a.send_message(BROKER_URL, {"operation": "subscribe", "agent_id": self.agent_id,
-                                                  "topic": topic, "callback_url": self.url})
+                                                  "topic": topic, "callback_url": self.url}, api_key=self.key)
             self.log("subscribe %s -> %s" % (topic, reply.get("status")))
-        reply = a2a.send_message(BROKER_URL, {"operation": "replay", "agent_id": self.agent_id})
+        reply = a2a.send_message(BROKER_URL, {"operation": "replay", "agent_id": self.agent_id}, api_key=self.key)
         if reply.get("replaying"):
             self.log("catching up on %d missed event(s)" % reply["replaying"])
 
@@ -192,10 +244,14 @@ class SubscriberAgent:
             self.name, self.role, self.url,
             [("deliver_event", "Receive event", "Receives fleet events delivered by the PubSub broker"),
              ("status", "Status", "Reports subscriptions and memory size")])
-        server = threading.Thread(target=a2a.serve, args=(HOST, self.port, card, self.handle), daemon=True)
-        server.start()
+        a2a.serve_in_background(HOST, self.port, card, self.handle)
+        for _ in range(40):  # wait until our own server answers before subscribing
+            try:
+                a2a.get_agent_card(self.url, timeout=1)
+                break
+            except Exception:
+                time.sleep(0.25)
         self.log("running at %s | decisions use %s" % (self.url, mode_label()))
-        time.sleep(0.5)
         self.connect_to_broker()
         try:
             while True:

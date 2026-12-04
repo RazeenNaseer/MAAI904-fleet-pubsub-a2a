@@ -12,9 +12,9 @@ import ssl
 import urllib.error
 import urllib.request
 
-from config import ROOT
+import config  # noqa: F401  (loads .env)
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_URL = os.environ.get("GROQ_URL", "https://api.groq.com/openai/v1/chat/completions")
 _warned = {"done": False}
 
 
@@ -32,22 +32,6 @@ def _ssl_context():
 
 
 _SSL = _ssl_context()
-
-
-def _load_env_file():
-    """Read KEY=VALUE lines from the project's .env file (no extra package needed)."""
-    env_path = ROOT / ".env"
-    if not env_path.exists():
-        return
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
-
-
-_load_env_file()
 
 
 def llm_enabled():

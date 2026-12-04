@@ -12,7 +12,7 @@ import argparse
 import json
 import time
 
-from config import BROKER_URL, PUBLISHER_ID, ROOT
+from config import AGENT_KEYS, BROKER_URL, PUBLISHER_ID, ROOT
 from common import a2a
 from common.log import say
 
@@ -29,11 +29,12 @@ def publish(sample):
     event.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S"))
     log("publishing %s %s on %s" % (event["event_id"], event["event_type"], sample["topic"]))
     reply = a2a.send_message(BROKER_URL, {"operation": "publish", "agent_id": PUBLISHER_ID,
-                                          "topic": sample["topic"], "event": event})
+                                          "topic": sample["topic"], "event": event},
+                             api_key=AGENT_KEYS[PUBLISHER_ID])
     status = reply.get("status")
     if status == "published":
-        log("  broker: severity %s, routed to %s, delivered to %s" % (
-            reply["severity"].upper(), ", ".join(reply["routed_to"]), ", ".join(reply["recipients"]) or "nobody"))
+        log("  broker: seq %s, severity %s, routed to %s, delivered to %s" % (
+            reply["seq"], reply["severity"].upper(), ", ".join(reply["routed_to"]), ", ".join(reply["recipients"]) or "nobody"))
     else:
         log("  broker: %s %s" % (status, reply.get("reason", "")), "error")
     return reply

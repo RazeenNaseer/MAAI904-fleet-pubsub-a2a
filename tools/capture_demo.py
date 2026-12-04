@@ -8,6 +8,7 @@ It (1) starts the broker and the 3 subscribers, (2) publishes sample events 1-8,
 restarts it to show replay, (5) stops everything, then (6) runs the automatic test.
 All output is saved in data/logs/ and the events stay in data/broker.db.
 Takes about 3 minutes with the Groq LLM. Keep this window open until it says DONE.
+The screenshots in docs/screenshots were taken from this run's terminals, logs and dashboard.
 """
 import os
 import subprocess
@@ -107,7 +108,7 @@ def main():
     run_to_log(["tests/test_system.py", "--llm"], "test_results.log")
     print((LOGS / "test_results.log").read_text().strip().splitlines()[-1])
 
-    print("\nDONE. Logs saved in data/logs. Tell Claude it has finished.")
+    print("\nDONE. Logs saved in data/logs.")
 
 
 if __name__ == "__main__":

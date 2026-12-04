@@ -1,169 +1,190 @@
 """
-A small, dependency-free implementation of the A2A (Agent2Agent) protocol wire format.
+A2A layer for the whole project, built on the official A2A Python SDK (a2a-sdk 1.3.0).
 
-What A2A gives us here:
-  * Agent Card  - every agent publishes a JSON description of itself at
-                  GET /.well-known/agent-card.json  (this is how agents discover each other)
-  * message/send - agents talk by sending JSON-RPC 2.0 requests whose params contain an
-                  A2A Message made of "parts". We use a "data" part to carry structured JSON.
+Every agent in the system uses the same four things from here:
 
-Publish/Subscribe is NOT part of A2A. Our operations (subscribe, publish, ...) are
-application-defined and travel inside the data part of a normal A2A message.
+  make_agent_card()  the agent's public card, served at /.well-known/agent-card.json
+  serve()            starts an A2A server (JSON-RPC over HTTP) around a handle(data) function
+  send_message()     A2A client call: send one data message, get the data reply back
+  get_agent_card()   discovery: download another agent's card
+
+Pub/Sub is not part of A2A itself. Our operations (subscribe, publish, ...) are our own
+and they travel inside the data part of a normal A2A message.
+
+Security: every agent has its own API key (config.AGENT_KEYS). The client puts it in the
+X-API-Key header, and the card advertises this as an apiKey security scheme. The server
+passes the caller's key to handle(), so the broker can check that the key really belongs
+to the agent_id written in the message.
 """
-import json
-import uuid
-import urllib.request
-import urllib.error
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+import asyncio
+import threading
 
-PROTOCOL_VERSION = "0.3.0"
+import httpx
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from a2a.client import A2ACardResolver, ClientConfig, create_client
+from a2a.helpers import get_data_parts, get_message_text, new_data_message
+from a2a.server.agent_execution import AgentExecutor
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+from a2a.server.tasks import InMemoryTaskStore
+from a2a.types import (AgentCapabilities, AgentCard, AgentInterface, AgentSkill,
+                       APIKeySecurityScheme, Role, SecurityRequirement, SecurityScheme,
+                       SendMessageRequest, StringList)
+
 AGENT_CARD_PATH = "/.well-known/agent-card.json"
+API_KEY_HEADER = "X-API-Key"
 
 
 class A2AError(Exception):
-    """Raised when the other agent answers with a JSON-RPC error."""
+    """The other agent could not be reached or did not send a usable reply."""
 
 
-def new_id():
-    return str(uuid.uuid4())
+# --------------------------------------------------------------------------- helpers
+def _clean(value):
+    """A2A data parts are protobuf Values, so whole numbers come back as floats (128 -> 128.0).
+    Turn them back into ints so the agents see the same event that was published."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {k: _clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean(v) for v in value]
+    return value
 
 
+def _data_of(message):
+    parts = get_data_parts(message.parts)
+    if parts:
+        return _clean(parts[0])
+    text = get_message_text(message)
+    return {"text": text} if text else None
+
+
+# --------------------------------------------------------------------------- server side
 def make_agent_card(name, description, url, skills):
-    """Build an A2A Agent Card. `skills` is a list of (id, name, description) tuples."""
-    return {
-        "name": name,
-        "description": description,
-        "url": url,
-        "version": "1.0.0",
-        "protocolVersion": PROTOCOL_VERSION,
-        "preferredTransport": "JSONRPC",
-        "capabilities": {"streaming": False, "pushNotifications": False},
-        "defaultInputModes": ["application/json"],
-        "defaultOutputModes": ["application/json"],
-        "skills": [
-            {"id": sid, "name": sname, "description": sdesc, "tags": ["fleet", "pubsub"]}
-            for sid, sname, sdesc in skills
-        ],
-    }
-
-
-def build_request(data):
-    """Wrap a Python dict in an A2A message/send JSON-RPC request."""
-    return {
-        "jsonrpc": "2.0",
-        "id": new_id(),
-        "method": "message/send",
-        "params": {
-            "message": {
-                "kind": "message",
-                "role": "user",
-                "messageId": new_id(),
-                "parts": [{"kind": "data", "data": data}],
-            }
-        },
-    }
-
-
-def extract_data(message):
-    """Return the first data part of an A2A message (or the text part as {'text': ...})."""
-    for part in message.get("parts", []):
-        if part.get("kind") == "data":
-            return part.get("data")
-    for part in message.get("parts", []):
-        if part.get("kind") == "text":
-            return {"text": part.get("text")}
-    return None
-
-
-def send_message(url, data, timeout=10):
-    """A2A client: send `data` to the agent at `url` and return the data it replies with."""
-    body = json.dumps(build_request(data)).encode("utf-8")
-    req = urllib.request.Request(
-        url.rstrip("/") + "/", data=body, headers={"Content-Type": "application/json"}
+    """Build the Agent Card. `skills` is a list of (id, name, description) tuples."""
+    return AgentCard(
+        name=name,
+        description=description,
+        version="2.0.0",
+        supported_interfaces=[AgentInterface(url=url.rstrip("/") + "/", protocol_binding="JSONRPC",
+                                             protocol_version="1.0")],
+        capabilities=AgentCapabilities(streaming=False),
+        default_input_modes=["application/json"],
+        default_output_modes=["application/json"],
+        security_schemes={"agentKey": SecurityScheme(api_key_security_scheme=APIKeySecurityScheme(
+            name=API_KEY_HEADER, location="header",
+            description="Each agent has its own key; the broker checks it against the agent_id"))},
+        security_requirements=[SecurityRequirement(schemes={"agentKey": StringList()})],
+        skills=[AgentSkill(id=sid, name=sname, description=sdesc, tags=["fleet", "pubsub"])
+                for sid, sname, sdesc in skills],
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        reply = json.loads(resp.read().decode("utf-8"))
-    if "error" in reply:
-        raise A2AError(reply["error"].get("message", "unknown A2A error"))
-    return extract_data(reply["result"])
+
+
+class _Executor(AgentExecutor):
+    """Where the A2A protocol meets our own code: read the data part, call handle(), reply."""
+
+    def __init__(self, handle_fn):
+        self.handle_fn = handle_fn
+
+    async def execute(self, context, event_queue):
+        data = _data_of(context.message) if context.message else None
+        if not isinstance(data, dict):
+            result = {"status": "error", "reason": "expected a data part with a JSON object"}
+        else:
+            headers = (context.call_context.state or {}).get("headers", {}) if context.call_context else {}
+            caller_key = headers.get(API_KEY_HEADER.lower(), "")
+            try:
+                # Agents do slow work (LLM calls, SQLite), so run it off the event loop.
+                result = await asyncio.to_thread(self.handle_fn, data, caller_key)
+            except Exception as exc:  # one bad message must never take the agent down
+                result = {"status": "error", "reason": "internal error: %s" % exc}
+        await event_queue.enqueue_event(new_data_message(result))
+
+    async def cancel(self, context, event_queue):
+        raise NotImplementedError("tasks in this system finish at once, so there is nothing to cancel")
+
+
+def serve(host, port, card, handle_fn, extra_routes=None):
+    """Start an A2A server and block. handle_fn(data, caller_key) -> dict.
+
+    extra_routes: {(method, path): async fn(request) -> Response} for the dashboard.
+    """
+    handler = DefaultRequestHandler(agent_executor=_Executor(handle_fn),
+                                    task_store=InMemoryTaskStore(), agent_card=card)
+    routes = create_agent_card_routes(card) + create_jsonrpc_routes(handler, rpc_url="/")
+    for (method, path), fn in (extra_routes or {}).items():
+        routes.append(Route(path, fn, methods=[method]))
+    server = uvicorn.Server(uvicorn.Config(Starlette(routes=routes), host=host, port=port,
+                                           log_level="warning"))
+    server.run()
+
+
+def serve_in_background(host, port, card, handle_fn):
+    thread = threading.Thread(target=serve, args=(host, port, card, handle_fn), daemon=True)
+    thread.start()
+    return thread
+
+
+# --------------------------------------------------------------------------- client side
+_cards = {}
+_cards_lock = threading.Lock()
 
 
 def get_agent_card(url, timeout=5):
-    """A2A discovery: fetch another agent's Agent Card."""
-    with urllib.request.urlopen(url.rstrip("/") + AGENT_CARD_PATH, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """DISCOVERY: download an agent's card from its well-known URL (returns a dict)."""
+    r = httpx.get(url.rstrip("/") + AGENT_CARD_PATH, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
 
 
-def _rpc_error(req_id, code, message):
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+async def _send(url, data, api_key, timeout):
+    headers = {API_KEY_HEADER: api_key} if api_key else {}
+    async with httpx.AsyncClient(timeout=timeout, headers=headers) as http:
+        with _cards_lock:
+            card = _cards.get(url)
+        if card is None:  # discovery once per agent; the card is cached after that
+            card = await A2ACardResolver(http, url).get_agent_card()
+            with _cards_lock:
+                _cards[url] = card
+        client = await create_client(card, ClientConfig(streaming=False, httpx_client=http))
+        try:
+            request = SendMessageRequest(message=new_data_message(data, role=Role.ROLE_USER))
+            reply = None
+            async for response in client.send_message(request):
+                if response.HasField("message"):
+                    reply = _data_of(response.message)
+            return reply
+        finally:
+            await client.close()
 
 
-def serve(host, port, card, handle_fn, extra_get_routes=None):
-    """
-    Start an A2A server (blocks forever).
+def send_message(url, data, api_key="", timeout=15):
+    """A2A client: send `data` as a data part to the agent at `url` and return its data reply."""
+    try:
+        reply = asyncio.run(_send(url.rstrip("/"), data, api_key, timeout))
+    except Exception as exc:
+        with _cards_lock:          # the agent may have restarted; fetch its card again next time
+            _cards.pop(url.rstrip("/"), None)
+        raise A2AError("%s: %s" % (type(exc).__name__, exc)) from exc
+    if reply is None:
+        raise A2AError("the agent sent an empty reply")
+    return reply
 
-    handle_fn(data: dict) -> dict   is called for every incoming message/send.
-    extra_get_routes: {"/path": fn(query_dict) -> (status, body_bytes, content_type)}
-    """
-    extra_get_routes = extra_get_routes or {}
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):  # keep the terminal clean
-            pass
+def json_response(body, status=200):
+    return JSONResponse(body, status_code=status)
 
-        def _send(self, status, body, ctype="application/json"):
-            if isinstance(body, (dict, list)):
-                body = json.dumps(body).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
 
-        def do_GET(self):
-            parsed = urlparse(self.path)
-            if parsed.path in (AGENT_CARD_PATH, "/.well-known/agent.json"):
-                self._send(200, card)
-            elif parsed.path in extra_get_routes:
-                status, body, ctype = extra_get_routes[parsed.path](parse_qs(parsed.query))
-                self._send(status, body, ctype)
-            else:
-                self._send(404, {"error": "not found"})
+def html_response(body):
+    return Response(body, media_type="text/html; charset=utf-8")
 
-        def do_POST(self):
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                req = json.loads(self.rfile.read(length).decode("utf-8"))
-            except Exception:
-                self._send(200, _rpc_error(None, -32700, "Parse error"))
-                return
-            req_id = req.get("id")
-            if req.get("method") != "message/send":
-                self._send(200, _rpc_error(req_id, -32601, "Method not found"))
-                return
-            message = (req.get("params") or {}).get("message") or {}
-            data = extract_data(message)
-            if not isinstance(data, dict):
-                self._send(200, _rpc_error(req_id, -32602, "Expected a data part"))
-                return
-            try:
-                result = handle_fn(data)
-            except Exception as exc:  # never crash the server on one bad message
-                self._send(200, _rpc_error(req_id, -32603, "Internal error: %s" % exc))
-                return
-            self._send(200, {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "kind": "message",
-                    "role": "agent",
-                    "messageId": new_id(),
-                    "contextId": message.get("contextId") or new_id(),
-                    "parts": [{"kind": "data", "data": result}],
-                },
-            })
 
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    server.serve_forever()
+__all__ = ["A2AError", "AGENT_CARD_PATH", "API_KEY_HEADER", "make_agent_card", "serve",
+           "serve_in_background", "send_message", "get_agent_card", "json_response",
+           "html_response", "Request"]

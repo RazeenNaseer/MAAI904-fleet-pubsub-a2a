@@ -1,7 +1,7 @@
 """
 PubSub Broker Agent  (port 8000)
 
-The broker is itself an A2A agent (Approach B in the project brief). Other agents send it
+The broker is itself an A2A agent. Other agents send it
 normal A2A messages whose data part says which operation they want:
 
     subscribe        {operation, agent_id, topic, callback_url}
@@ -12,7 +12,10 @@ normal A2A messages whose data part says which operation they want:
     replay           {operation, agent_id}   -> re-deliver events this agent missed
 
 Extra features:
+    * Agent keys           - every request must carry the key of the agent_id it claims to be
     * SQLite event log    - every event is stored, so late or restarted agents can catch up
+    * Ordering             - each event gets a sequence number, and each subscriber has its own
+                             delivery queue, so it receives events in the order they were published
     * Duplicate protection - an event_id that was already published is ignored
     * Access control       - SUBSCRIBE_ACL and PUBLISH_ACL in config.py
     * Smart routing        - the broker rates each event's severity (LLM or rules) and
@@ -20,15 +23,18 @@ Extra features:
     * Retries              - failed deliveries are retried, then stored as "failed"
     * Live dashboard       - http://127.0.0.1:8000/dashboard
 """
+import asyncio
 import json
+import queue
 import sqlite3
 import threading
 import time
 from datetime import datetime
 
-from config import (ACTIONS_TOPIC, BROKER_PORT, BROKER_URL, DATA_DIR, DELIVERY_ATTEMPTS,
-                    HOST, PRIORITY_TOPIC, PUBLISH_ACL, SUBSCRIBE_ACL, TOPICS, ROOT)
-from common import a2a
+from config import (ACTIONS_TOPIC, AGENT_KEYS, BROKER_ID, BROKER_PORT, BROKER_URL, DATA_DIR,
+                    DELIVERY_ATTEMPTS, HOST, PRIORITY_TOPIC, PUBLISH_ACL, PUBLISHER_ID, ROOT,
+                    SUBSCRIBE_ACL, TOPICS)
+from common import a2a, fleet_tools
 from common.llm import ask_llm_json, mode_label
 from common.log import say
 
@@ -47,7 +53,7 @@ def init_db():
     with db_lock:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS events (
-                event_id TEXT PRIMARY KEY, topic TEXT, publisher TEXT, severity TEXT,
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE, topic TEXT, publisher TEXT, severity TEXT,
                 severity_reason TEXT, severity_source TEXT, routed_topics TEXT,
                 payload TEXT, received_at TEXT);
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -121,6 +127,19 @@ def classify(topic, event):
             return rule_sev, "%s (LLM said %s; safety rule raised it)" % (rule_reason, llm_sev), "groq + safety rule"
         return llm_sev, str(answer.get("reason", "")), "groq"
     return rule_sev, rule_reason, "rules"
+
+
+# --------------------------------------------------------------------------- identity
+def check_identity(data, caller_key):
+    """The agent_id in the message must match the API key in the request header."""
+    agent_id = data.get("agent_id")
+    expected = AGENT_KEYS.get(agent_id)
+    if expected and caller_key == expected and agent_id != BROKER_ID:
+        return None
+    what = "has no key" if not caller_key else "used a key that does not belong to it"
+    log("ACCESS DENIED: request as '%s' %s" % (agent_id, what), "error")
+    audit("DENIED", "%s: %s (%s)" % (agent_id, what, data.get("operation")))
+    return {"status": "denied", "reason": "agent '%s' could not be verified (%s)" % (agent_id, what)}
 
 
 # --------------------------------------------------------------------------- operations
@@ -197,20 +216,23 @@ def op_publish(data):
         routed.append(PRIORITY_TOPIC)
 
     with db_lock:
-        conn.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                     (event_id, topic, publisher, severity, reason, source,
-                      json.dumps(routed), json.dumps(event), ts()))
+        cur = conn.execute("INSERT INTO events (event_id, topic, publisher, severity, severity_reason, "
+                           "severity_source, routed_topics, payload, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (event_id, topic, publisher, severity, reason, source,
+                            json.dumps(routed), json.dumps(event), ts()))
+        seq = cur.lastrowid
         conn.commit()
 
     if topic == ACTIONS_TOPIC:
         log("action from %s stored: %s" % (publisher, event.get("action", "")), "grey")
     else:
-        log("published %s on %s | severity %s (%s: %s)" % (event_id, topic, severity.upper(), source, reason))
+        log("published %s (seq %d) on %s | severity %s (%s: %s)" % (event_id, seq, topic, severity.upper(),
+                                                                   source, reason))
         if PRIORITY_TOPIC in routed:
             log("SMART ROUTING: %s copied to %s" % (event_id, PRIORITY_TOPIC))
 
     recipients = deliver_to_subscribers(event_id, routed, publisher)
-    return {"status": "published", "event_id": event_id, "severity": severity,
+    return {"status": "published", "event_id": event_id, "seq": seq, "severity": severity,
             "severity_reason": reason, "routed_to": routed, "recipients": recipients}
 
 
@@ -228,13 +250,37 @@ def subscribers_for(topics, exclude=None):
     return result
 
 
+# One delivery queue and one worker thread per subscriber: different agents are served in
+# parallel, but each agent gets its events one at a time, in publish (seq) order.
+queues = {}
+queues_lock = threading.Lock()
+
+
+def _worker(agent_id):
+    q = queues[agent_id]
+    while True:
+        event_id, url, matched, replayed = q.get()
+        try:
+            deliver(event_id, agent_id, url, matched, replayed)
+        finally:
+            q.task_done()
+
+
+def enqueue(agent_id, event_id, url, matched, replayed=False):
+    with queues_lock:
+        if agent_id not in queues:
+            queues[agent_id] = queue.Queue()
+            threading.Thread(target=_worker, args=(agent_id,), daemon=True).start()
+    with db_lock:
+        conn.execute("INSERT OR REPLACE INTO deliveries VALUES (?, ?, 'pending', 0, ?)", (event_id, agent_id, ts()))
+        conn.commit()
+    queues[agent_id].put((event_id, url, matched, replayed))
+
+
 def deliver_to_subscribers(event_id, routed, publisher):
     targets = subscribers_for(routed, exclude=publisher)
     for agent_id, (url, matched) in targets.items():
-        with db_lock:
-            conn.execute("INSERT OR REPLACE INTO deliveries VALUES (?, ?, 'pending', 0, ?)", (event_id, agent_id, ts()))
-            conn.commit()
-        threading.Thread(target=deliver, args=(event_id, agent_id, url, matched), daemon=True).start()
+        enqueue(agent_id, event_id, url, matched)
     return sorted(targets.keys())
 
 
@@ -244,6 +290,7 @@ def deliver(event_id, agent_id, url, matched_topics, replayed=False):
         row = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
     payload = {
         "operation": "deliver_event",
+        "seq": row["seq"],
         "topic": row["topic"],
         "matched_topics": matched_topics,
         "published_by": row["publisher"],
@@ -254,7 +301,7 @@ def deliver(event_id, agent_id, url, matched_topics, replayed=False):
     }
     for attempt in range(1, DELIVERY_ATTEMPTS + 1):
         try:
-            a2a.send_message(url, payload, timeout=10)
+            a2a.send_message(url, payload, api_key=AGENT_KEYS[BROKER_ID], timeout=10)
             with db_lock:
                 conn.execute("UPDATE deliveries SET status='delivered', attempts=?, updated_at=? "
                              "WHERE event_id=? AND agent_id=?", (attempt, ts(), event_id, agent_id))
@@ -277,7 +324,7 @@ def op_replay(data):
     agent_id = data.get("agent_id")
     with db_lock:
         subs = conn.execute("SELECT topic, callback_url FROM subscriptions WHERE agent_id = ?", (agent_id,)).fetchall()
-        events = conn.execute("SELECT event_id, routed_topics, publisher FROM events ORDER BY rowid").fetchall()
+        events = conn.execute("SELECT event_id, routed_topics, publisher FROM events ORDER BY seq").fetchall()
         done = {r["event_id"] for r in conn.execute(
             "SELECT event_id FROM deliveries WHERE agent_id = ? AND status = 'delivered'", (agent_id,))}
     if not subs:
@@ -290,17 +337,11 @@ def op_replay(data):
         if matched and ev["event_id"] not in done and ev["publisher"] != agent_id:
             missed.append((ev["event_id"], matched))
 
-    def run():
-        for event_id, matched in missed:
-            with db_lock:
-                conn.execute("INSERT OR REPLACE INTO deliveries VALUES (?, ?, 'pending', 0, ?)", (event_id, agent_id, ts()))
-                conn.commit()
-            deliver(event_id, agent_id, url, matched, replayed=True)
-
     if missed:
-        log("REPLAY: sending %d missed event(s) to %s" % (len(missed), agent_id))
+        log("REPLAY: sending %d missed event(s) to %s, oldest first" % (len(missed), agent_id))
         audit("REPLAY", "%d event(s) replayed to %s" % (len(missed), agent_id))
-        threading.Thread(target=run, daemon=True).start()
+        for event_id, matched in missed:
+            enqueue(agent_id, event_id, url, matched, replayed=True)
     return {"status": "ok", "replaying": len(missed)}
 
 
@@ -314,29 +355,82 @@ OPERATIONS = {
 }
 
 
-def handle(data):
-    op = OPERATIONS.get(data.get("operation"))
+PROTECTED = {"subscribe", "unsubscribe", "publish", "replay"}
+
+
+def handle(data, caller_key=""):
+    name = data.get("operation")
+    op = OPERATIONS.get(name)
     if not op:
-        return {"status": "error", "reason": "unknown operation %s" % data.get("operation")}
+        return {"status": "error", "reason": "unknown operation %s" % name}
+    if name in PROTECTED:
+        denied = check_identity(data, caller_key)
+        if denied:
+            return denied
     return op(data)
 
 
 # --------------------------------------------------------------------------- dashboard
-def route_state(_query):
+SAMPLES = json.loads((ROOT / "events" / "sample_events.json").read_text(encoding="utf-8"))
+
+
+def state():
     with db_lock:
         events = [dict(r) for r in conn.execute(
-            "SELECT event_id, topic, publisher, severity, severity_reason, severity_source, routed_topics, payload, received_at "
-            "FROM events ORDER BY rowid DESC LIMIT 60")]
+            "SELECT seq, event_id, topic, publisher, severity, severity_reason, severity_source, routed_topics, "
+            "payload, received_at FROM events ORDER BY seq DESC LIMIT 60")]
         subs = [dict(r) for r in conn.execute("SELECT agent_id, topic FROM subscriptions ORDER BY topic, agent_id")]
         deliveries = [dict(r) for r in conn.execute("SELECT event_id, agent_id, status FROM deliveries")]
         audit_rows = [dict(r) for r in conn.execute("SELECT ts, kind, detail FROM audit ORDER BY id DESC LIMIT 40")]
-    return 200, {"events": events, "subscriptions": subs, "deliveries": deliveries,
-                 "audit": audit_rows, "mode": mode_label()}, "application/json"
+    return {"events": events, "subscriptions": subs, "deliveries": deliveries, "audit": audit_rows,
+            "tools": fleet_tools.recent_tool_calls(), "mode": mode_label()}
 
 
-def route_dashboard(_query):
-    html = (ROOT / "dashboard.html").read_bytes()
-    return 200, html, "text/html; charset=utf-8"
+async def route_state(_request):
+    return a2a.json_response(await asyncio.to_thread(state))
+
+
+async def route_dashboard(_request):
+    return a2a.html_response((ROOT / "dashboard.html").read_bytes())
+
+
+async def route_samples(_request):
+    return a2a.json_response([{"label": s["label"], "event_id": s["event"]["event_id"]} for s in SAMPLES])
+
+
+async def route_demo_publish(request):
+    """Demo button: the Telematics Agent publishes sample event i to the broker over A2A."""
+    body = await request.json()
+    sample = SAMPLES[int(body.get("index", 0))]
+    event = dict(sample["event"], timestamp=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
+    msg = {"operation": "publish", "agent_id": PUBLISHER_ID, "topic": sample["topic"], "event": event}
+    reply = await asyncio.to_thread(a2a.send_message, BROKER_URL, msg, AGENT_KEYS[PUBLISHER_ID])
+    return a2a.json_response(reply)
+
+
+async def route_demo_attack(_request):
+    """Demo button: an unknown agent tries four things over A2A, and the broker refuses all of them."""
+    stamp = str(int(time.time()))
+    tries = [
+        ("subscribe to fleet.priority", {"operation": "subscribe", "agent_id": "marketing_agent",
+                                         "topic": "fleet.priority", "callback_url": "http://127.0.0.1:8009"}, ""),
+        ("publish a fake event", {"operation": "publish", "agent_id": "marketing_agent", "topic": "fleet.safety",
+                                  "event": {"event_id": "FAKE-" + stamp, "event_type": "OVERSPEED",
+                                            "vehicle_id": "V-999"}}, ""),
+        ("pretend to be the Telematics Agent", {"operation": "publish", "agent_id": PUBLISHER_ID,
+                                                "topic": "fleet.safety",
+                                                "event": {"event_id": "SPOOF-" + stamp, "event_type": "OVERSPEED",
+                                                          "vehicle_id": "V-999"}}, "stolen-or-guessed-key"),
+        ("publish straight to fleet.priority", {"operation": "publish", "agent_id": "marketing_agent",
+                                                "topic": "fleet.priority",
+                                                "event": {"event_id": "FAKE-P-" + stamp,
+                                                          "event_type": "ENGINE_WARNING", "vehicle_id": "V-999"}}, ""),
+    ]
+    out = []
+    for label, msg, key in tries:
+        reply = await asyncio.to_thread(a2a.send_message, BROKER_URL, msg, key)
+        out.append({"attempt": label, "status": reply.get("status")})
+    return a2a.json_response(out)
 
 
 CARD = a2a.make_agent_card(
@@ -358,8 +452,11 @@ if __name__ == "__main__":
     log("Agent Card:  %s%s" % (BROKER_URL, a2a.AGENT_CARD_PATH))
     log("Dashboard:   %s/dashboard" % BROKER_URL)
     log("Severity rating uses: %s" % mode_label())
+    fleet_tools.init_backoffice()
     try:
-        a2a.serve(HOST, BROKER_PORT, CARD, handle,
-                  {"/dashboard": route_dashboard, "/api/state": route_state, "/": route_dashboard})
+        a2a.serve(HOST, BROKER_PORT, CARD, handle, {
+            ("GET", "/"): route_dashboard, ("GET", "/dashboard"): route_dashboard,
+            ("GET", "/api/state"): route_state, ("GET", "/api/samples"): route_samples,
+            ("POST", "/api/demo/publish"): route_demo_publish, ("POST", "/api/demo/attack"): route_demo_attack})
     except KeyboardInterrupt:
         pass
