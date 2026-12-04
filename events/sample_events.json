@@ -1,0 +1,119 @@
+[
+  {
+    "label": "Routine service due (low -> Maintenance only)",
+    "topic": "fleet.maintenance",
+    "event": {
+      "event_id": "EVT-001",
+      "event_type": "SERVICE_DUE",
+      "vehicle_id": "V-101",
+      "vehicle": "Toyota Hiace",
+      "km_overdue": 300,
+      "customer": "Mr. Ahmed"
+    }
+  },
+  {
+    "label": "Low fuel (medium -> Dispatch only)",
+    "topic": "fleet.fuel",
+    "event": {
+      "event_id": "EVT-002",
+      "event_type": "LOW_FUEL",
+      "vehicle_id": "V-205",
+      "vehicle": "Nissan Patrol",
+      "fuel_percent": 12,
+      "location": "Sheikh Zayed Road, Dubai",
+      "customer": "Ms. Fatima"
+    }
+  },
+  {
+    "label": "Severe overspeeding (high -> smart routing to fleet.priority, all 3 agents)",
+    "topic": "fleet.safety",
+    "event": {
+      "event_id": "EVT-003",
+      "event_type": "OVERSPEED",
+      "vehicle_id": "V-310",
+      "vehicle": "Toyota Camry",
+      "speed_kmh": 128,
+      "speed_limit_kmh": 80,
+      "location": "Al Khail Road, Dubai",
+      "customer": "Mr. John"
+    }
+  },
+  {
+    "label": "Engine overheating (high -> all 3 agents)",
+    "topic": "fleet.maintenance",
+    "event": {
+      "event_id": "EVT-004",
+      "event_type": "ENGINE_WARNING",
+      "vehicle_id": "V-101",
+      "vehicle": "Toyota Hiace",
+      "engine_temp_c": 118,
+      "warning_code": "P0217",
+      "customer": "Mr. Ahmed"
+    }
+  },
+  {
+    "label": "Same driver overspeeds again (memory: agents remember EVT-003)",
+    "topic": "fleet.safety",
+    "event": {
+      "event_id": "EVT-005",
+      "event_type": "OVERSPEED",
+      "vehicle_id": "V-310",
+      "vehicle": "Toyota Camry",
+      "speed_kmh": 125,
+      "speed_limit_kmh": 80,
+      "location": "Emirates Road, Dubai",
+      "customer": "Mr. John"
+    }
+  },
+  {
+    "label": "DUPLICATE of EVT-002 (broker ignores it)",
+    "topic": "fleet.fuel",
+    "event": {
+      "event_id": "EVT-002",
+      "event_type": "LOW_FUEL",
+      "vehicle_id": "V-205",
+      "vehicle": "Nissan Patrol",
+      "fuel_percent": 12,
+      "location": "Sheikh Zayed Road, Dubai",
+      "customer": "Ms. Fatima"
+    }
+  },
+  {
+    "label": "Harsh braking (medium -> Dispatch only)",
+    "topic": "fleet.safety",
+    "event": {
+      "event_id": "EVT-007",
+      "event_type": "HARSH_BRAKING",
+      "vehicle_id": "V-412",
+      "vehicle": "Kia Sportage",
+      "deceleration_g": 0.7,
+      "customer": "Ms. Priya"
+    }
+  },
+  {
+    "label": "Dangerously low tyre pressure (high -> all 3 agents)",
+    "topic": "fleet.maintenance",
+    "event": {
+      "event_id": "EVT-008",
+      "event_type": "LOW_TYRE_PRESSURE",
+      "vehicle_id": "V-205",
+      "vehicle": "Nissan Patrol",
+      "tyre_pressure_psi": 19,
+      "tyre": "front left",
+      "customer": "Ms. Fatima"
+    }
+  },
+  {
+    "label": "Engine warning while the Customer Agent is offline (replay demo)",
+    "topic": "fleet.maintenance",
+    "event": {
+      "event_id": "EVT-009",
+      "event_type": "ENGINE_WARNING",
+      "vehicle_id": "V-412",
+      "vehicle": "Kia Sportage",
+      "engine_temp_c": 121,
+      "warning_code": "P0217",
+      "customer": "Ms. Priya"
+    }
+  }
+]

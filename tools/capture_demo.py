@@ -1,0 +1,121 @@
+"""
+One-command demo run that records everything for the screenshots and the report.
+
+    python3 tools/capture_demo.py
+
+It (1) starts the broker and the 3 subscribers, (2) publishes sample events 1-8,
+(3) runs the unauthorised-agent check, (4) stops the Customer Agent, publishes event 9,
+restarts it to show replay, (5) stops everything, then (6) runs the automatic test.
+All output is saved in data/logs/ and the events stay in data/broker.db.
+Takes about 3 minutes with the Groq LLM. Keep this window open until it says DONE.
+"""
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import json
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.chdir(ROOT)
+
+from config import BROKER_URL, DATA_DIR  # noqa: E402
+
+LOGS = DATA_DIR / "logs"
+PY = sys.executable
+procs = {}
+
+
+def step(text):
+    print("\n=== %s" % text)
+    sys.stdout.flush()
+
+
+def start(name):
+    log = open(LOGS / ("%s.log" % name), "a")
+    procs[name] = subprocess.Popen([PY, "-u", "%s.py" % name], stdout=log, stderr=subprocess.STDOUT)
+
+
+def stop(name):
+    p = procs.get(name)
+    if p and p.poll() is None:
+        p.terminate()
+        p.wait(timeout=10)
+
+
+def run_to_log(args, logname):
+    with open(LOGS / logname, "a") as log:
+        subprocess.run([PY, "-u"] + args, stdout=log, stderr=subprocess.STDOUT)
+
+
+def subscriptions():
+    try:
+        with urllib.request.urlopen(BROKER_URL + "/api/state", timeout=3) as r:
+            return len(json.loads(r.read())["subscriptions"])
+    except Exception:
+        return 0
+
+
+def main():
+    for f in DATA_DIR.glob("*.db"):
+        f.unlink()
+    LOGS.mkdir(exist_ok=True)
+    for f in LOGS.glob("*.log"):
+        f.unlink()
+
+    step("Starting the broker and the 3 subscriber agents")
+    start("broker_agent")
+    time.sleep(1.5)
+    for name in ("maintenance_agent", "dispatch_agent", "customer_agent"):
+        start(name)
+        time.sleep(0.5)
+    for _ in range(40):
+        if subscriptions() >= 6:
+            break
+        time.sleep(0.5)
+    print("    %d subscriptions registered" % subscriptions())
+
+    step("Publishing events 1-8 (about 8 seconds each so the LLM can answer)")
+    for n in range(1, 9):
+        print("    event %d" % n)
+        sys.stdout.flush()
+        run_to_log(["publisher_agent.py", "--event", str(n)], "publisher.log")
+        time.sleep(8)
+
+    step("Running the unauthorised-agent check")
+    run_to_log(["tests/unauthorized_agent.py"], "unauthorized.log")
+    time.sleep(1)
+
+    step("Replay demo: stopping the Customer Agent and publishing event 9")
+    stop("customer_agent")
+    with open(LOGS / "customer_agent.log", "a") as log:
+        log.write("\n--- Customer Notification Agent stopped (simulating an outage) ---\n\n")
+    run_to_log(["publisher_agent.py", "--event", "9"], "publisher.log")
+    print("    waiting while the broker retries the offline agent...")
+    time.sleep(15)
+    print("    restarting the Customer Agent")
+    start("customer_agent")
+    time.sleep(20)
+
+    step("Stopping all agents")
+    for name in list(procs):
+        stop(name)
+    time.sleep(2)
+
+    step("Running the automatic test with the LLM (about 1-2 minutes)")
+    run_to_log(["tests/test_system.py", "--llm"], "test_results.log")
+    print((LOGS / "test_results.log").read_text().strip().splitlines()[-1])
+
+    print("\nDONE. Logs saved in data/logs. Tell Claude it has finished.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        for name in list(procs):
+            try:
+                stop(name)
+            except Exception:
+                pass

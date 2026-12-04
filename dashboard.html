@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fleet Pub/Sub over A2A - Live Dashboard</title>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8;
+          --high:#ef4444; --medium:#f59e0b; --low:#22c55e; --accent:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; }
+  h1 { font-size:20px; margin:0; } h2 { font-size:14px; margin:0 0 10px; color:var(--accent); text-transform:uppercase; letter-spacing:.05em; }
+  .mode { color:var(--muted); font-size:13px; }
+  main { display:grid; grid-template-columns: 2fr 1fr; gap:16px; padding:16px 24px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .stats { display:flex; gap:12px; grid-column:1 / -1; }
+  .stat { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .stat b { font-size:26px; display:block; } .stat span { color:var(--muted); font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; }
+  .sev { padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; color:#0f172a; }
+  .sev.high { background:var(--high); } .sev.medium { background:var(--medium); } .sev.low { background:var(--low); }
+  .topic { font-family:Menlo,monospace; font-size:12px; color:var(--accent); }
+  .muted { color:var(--muted); font-size:12px; }
+  .action { border-left:3px solid var(--accent); padding:6px 10px; margin-bottom:8px; background:#0f172a; border-radius:4px; font-size:13px; }
+  .audit { font-size:12px; padding:4px 0; border-bottom:1px solid var(--line); }
+  .k-DENIED, .k-DUPLICATE, .k-FAILED { color:var(--high); font-weight:700; }
+  .k-REPLAY { color:var(--medium); font-weight:700; } .k-SUBSCRIBE { color:var(--low); }
+  .scroll { max-height:420px; overflow:auto; }
+  .controls { grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .controls h2 { margin:0 12px 0 0; }
+  .btn { background:#0f172a; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 12px; font-size:13px; cursor:pointer; }
+  .btn:hover { border-color:var(--accent); }
+  .btn.hi { border-color:var(--high); } .btn.md { border-color:var(--medium); } .btn.lo { border-color:var(--low); }
+  .btn.bad { background:#3b0d0d; border-color:var(--high); }
+  .btn:disabled { opacity:.5; cursor:wait; }
+  #result { width:100%; font-size:13px; color:var(--muted); min-height:18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fleet Monitoring &mdash; Publish/Subscribe on top of A2A</h1>
+  <div class="mode" id="mode"></div>
+</header>
+<main>
+  <div class="panel controls">
+    <h2>Demo controls</h2>
+    <button class="btn lo" onclick="sendSample(0, this)">1 · Service due</button><button class="btn md" onclick="sendSample(1, this)">2 · Low fuel</button><button class="btn hi" onclick="sendSample(2, this)">3 · Overspeed 128</button><button class="btn hi" onclick="sendSample(3, this)">4 · Engine 118 °C</button><button class="btn hi" onclick="sendSample(4, this)">5 · Same car speeds again</button><button class="btn md" onclick="sendSample(5, this)">6 · Duplicate of 2</button><button class="btn md" onclick="sendSample(6, this)">7 · Harsh braking</button><button class="btn hi" onclick="sendSample(7, this)">8 · Tyre 19 psi</button><button class="btn hi" onclick="sendSample(8, this)">9 · Engine 121 °C</button>
+    <button class="btn bad" onclick="attack(this)">Unauthorised agent attack</button>
+    <div id="result">Each button makes the Telematics Agent publish one event to the broker over A2A (message/send).</div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b id="s-events">0</b><span>vehicle events published</span></div>
+    <div class="stat"><b id="s-high">0</b><span>high severity (smart-routed to fleet.priority)</span></div>
+    <div class="stat"><b id="s-deliv">0</b><span>A2A deliveries to subscribers</span></div>
+    <div class="stat"><b id="s-actions">0</b><span>decisions published by agents</span></div>
+    <div class="stat"><b id="s-blocked">0</b><span>duplicates / access denials blocked</span></div>
+  </div>
+  <div class="panel">
+    <h2>Event stream</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Time</th><th>Event</th><th>Vehicle</th><th>Severity</th><th>Routed to</th><th>Delivered to</th></tr></thead>
+      <tbody id="events"></tbody>
+    </table></div>
+  </div>
+  <div class="panel">
+    <h2>Subscriptions</h2>
+    <div id="subs"></div>
+  </div>
+  <div class="panel">
+    <h2>Agent decisions (topic fleet.actions)</h2>
+    <div class="scroll" id="actions"></div>
+  </div>
+  <div class="panel">
+    <h2>Broker audit log</h2>
+    <div class="scroll" id="audit"></div>
+  </div>
+</main>
+<script>
+const SAMPLES = [{"label": "Routine service due (low -> Maintenance only)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-001", "event_type": "SERVICE_DUE", "vehicle_id": "V-101", "vehicle": "Toyota Hiace", "km_overdue": 300, "customer": "Mr. Ahmed"}}, {"label": "Low fuel (medium -> Dispatch only)", "topic": "fleet.fuel", "event": {"event_id": "EVT-002", "event_type": "LOW_FUEL", "vehicle_id": "V-205", "vehicle": "Nissan Patrol", "fuel_percent": 12, "location": "Sheikh Zayed Road, Dubai", "customer": "Ms. Fatima"}}, {"label": "Severe overspeeding (high -> smart routing to fleet.priority, all 3 agents)", "topic": "fleet.safety", "event": {"event_id": "EVT-003", "event_type": "OVERSPEED", "vehicle_id": "V-310", "vehicle": "Toyota Camry", "speed_kmh": 128, "speed_limit_kmh": 80, "location": "Al Khail Road, Dubai", "customer": "Mr. John"}}, {"label": "Engine overheating (high -> all 3 agents)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-004", "event_type": "ENGINE_WARNING", "vehicle_id": "V-101", "vehicle": "Toyota Hiace", "engine_temp_c": 118, "warning_code": "P0217", "customer": "Mr. Ahmed"}}, {"label": "Same driver overspeeds again (memory: agents remember EVT-003)", "topic": "fleet.safety", "event": {"event_id": "EVT-005", "event_type": "OVERSPEED", "vehicle_id": "V-310", "vehicle": "Toyota Camry", "speed_kmh": 125, "speed_limit_kmh": 80, "location": "Emirates Road, Dubai", "customer": "Mr. John"}}, {"label": "DUPLICATE of EVT-002 (broker ignores it)", "topic": "fleet.fuel", "event": {"event_id": "EVT-002", "event_type": "LOW_FUEL", "vehicle_id": "V-205", "vehicle": "Nissan Patrol", "fuel_percent": 12, "location": "Sheikh Zayed Road, Dubai", "customer": "Ms. Fatima"}}, {"label": "Harsh braking (medium -> Dispatch only)", "topic": "fleet.safety", "event": {"event_id": "EVT-007", "event_type": "HARSH_BRAKING", "vehicle_id": "V-412", "vehicle": "Kia Sportage", "deceleration_g": 0.7, "customer": "Ms. Priya"}}, {"label": "Dangerously low tyre pressure (high -> all 3 agents)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-008", "event_type": "LOW_TYRE_PRESSURE", "vehicle_id": "V-205", "vehicle": "Nissan Patrol", "tyre_pressure_psi": 19, "tyre": "front left", "customer": "Ms. Fatima"}}, {"label": "Engine warning while the Customer Agent is offline (replay demo)", "topic": "fleet.maintenance", "event": {"event_id": "EVT-009", "event_type": "ENGINE_WARNING", "vehicle_id": "V-412", "vehicle": "Kia Sportage", "engine_temp_c": 121, "warning_code": "P0217", "customer": "Ms. Priya"}}];
+async function a2a(data) {
+  const r = await fetch("/", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({jsonrpc:"2.0", id: crypto.randomUUID(), method:"message/send", params:{message:{kind:"message", role:"user", messageId: crypto.randomUUID(), parts:[{kind:"data", data}]}}})});
+  const j = await r.json(); return j.result ? j.result.parts[0].data : {status:"error", reason: j.error && j.error.message};
+}
+function say(t) { document.getElementById("result").textContent = t; }
+async function sendSample(i, b) {
+  const s = SAMPLES[i]; b.disabled = true; say("Publishing " + s.event.event_id + " on " + s.topic + "…");
+  const ev = Object.assign({timestamp: new Date().toISOString().slice(0,19)}, s.event);
+  const r = await a2a({operation:"publish", agent_id:"telematics_agent", topic:s.topic, event:ev});
+  b.disabled = false;
+  if (r.status === "published") say(r.event_id + ": severity " + r.severity.toUpperCase() + " (" + r.severity_reason + ") → routed to " + r.routed_to.join(" + ") + " → delivered to " + (r.recipients.join(", ") || "nobody"));
+  else say(s.event.event_id + ": " + r.status + (r.reason ? " – " + r.reason : " – the broker already has this event"));
+  refresh();
+}
+async function attack(b) {
+  b.disabled = true;
+  const x = await a2a({operation:"subscribe", agent_id:"marketing_agent", topic:"fleet.priority", callback_url:"http://127.0.0.1:8009"});
+  const y = await a2a({operation:"publish", agent_id:"marketing_agent", topic:"fleet.safety", event:{event_id:"FAKE-" + Date.now(), event_type:"OVERSPEED", vehicle_id:"V-999"}});
+  const z = await a2a({operation:"publish", agent_id:"marketing_agent", topic:"fleet.priority", event:{event_id:"FAKE-P-" + Date.now(), event_type:"ENGINE_WARNING", vehicle_id:"V-999"}});
+  b.disabled = false; say("Marketing agent: subscribe " + x.status + ", fake publish " + y.status + ", publish to fleet.priority " + z.status + " (see the audit log)."); refresh();
+}
+</script>
+<script>
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+async function refresh() {
+  let st;
+  try { st = await (await fetch("/api/state")).json(); } catch (e) { return; }
+  document.getElementById("mode").textContent = "Decisions: " + st.mode;
+  const vehicleEvents = st.events.filter(e => e.topic !== "fleet.actions");
+  const actions = st.events.filter(e => e.topic === "fleet.actions");
+  const delivered = {};
+  st.deliveries.forEach(d => { (delivered[d.event_id] = delivered[d.event_id] || []).push(d); });
+  document.getElementById("s-events").textContent = vehicleEvents.length;
+  document.getElementById("s-high").textContent = vehicleEvents.filter(e => e.severity === "high").length;
+  document.getElementById("s-deliv").textContent = st.deliveries.filter(d => d.status === "delivered" && !d.event_id.startsWith("ACT-")).length;
+  document.getElementById("s-actions").textContent = actions.length;
+  document.getElementById("s-blocked").textContent = st.audit.filter(a => a.kind === "DENIED" || a.kind === "DUPLICATE").length;
+
+  document.getElementById("events").innerHTML = vehicleEvents.map(e => {
+    const p = JSON.parse(e.payload);
+    const d = (delivered[e.event_id] || []).map(x => esc(x.agent_id.replace("_agent","")) + (x.status === "delivered" ? " &#10003;" : " (" + esc(x.status) + ")")).join("<br>");
+    return `<tr><td class="muted">${esc(e.received_at.slice(11))}</td>
+      <td><b>${esc(e.event_id)}</b><br><span class="muted">${esc(p.event_type)}</span></td>
+      <td>${esc(p.vehicle_id)}</td>
+      <td><span class="sev ${esc(e.severity)}">${esc(e.severity).toUpperCase()}</span><br><span class="muted">${esc(e.severity_source)}: ${esc(e.severity_reason)}</span></td>
+      <td>${JSON.parse(e.routed_topics).map(t => `<div class="topic">${esc(t)}</div>`).join("")}</td>
+      <td>${d || '<span class="muted">nobody</span>'}</td></tr>`;
+  }).join("");
+
+  const byTopic = {};
+  st.subscriptions.forEach(s => { (byTopic[s.topic] = byTopic[s.topic] || []).push(s.agent_id); });
+  document.getElementById("subs").innerHTML = Object.keys(byTopic).map(t =>
+    `<div style="margin-bottom:8px"><span class="topic">${esc(t)}</span><br><span class="muted">${byTopic[t].map(esc).join(", ")}</span></div>`).join("")
+    || '<span class="muted">No subscriptions yet</span>';
+
+  document.getElementById("actions").innerHTML = actions.map(a => {
+    const p = JSON.parse(a.payload);
+    return `<div class="action"><b>${esc(p.agent)}</b> <span class="muted">on ${esc(p.in_reply_to)} / ${esc(p.vehicle_id)} (${esc(p.decided_by)})</span><br>${esc(p.action)}${p.message ? `<br><span class="muted">${esc(p.message)}</span>` : ""}</div>`;
+  }).join("") || '<span class="muted">No decisions yet</span>';
+
+  document.getElementById("audit").innerHTML = st.audit.map(a =>
+    `<div class="audit"><span class="muted">${esc(a.ts.slice(11))}</span> <span class="k-${esc(a.kind)}">${esc(a.kind)}</span> ${esc(a.detail)}</div>`).join("");
+}
+refresh(); setInterval(refresh, 1500);
+</script>
+</body>
+</html>
