@@ -12,7 +12,7 @@ and publish the decision back to the broker.
 
 All communication between agents uses the official A2A Python SDK (`a2a-sdk` 1.3.0): Agent Cards
 for discovery and JSON-RPC messages with data parts. Publish/subscribe is not part of A2A itself, so
-our operations (subscribe, publish, replay ...) are our own and travel inside normal A2A messages.
+the subscribe, publish and replay operations are defined by this project and travel inside normal A2A messages.
 
 ![Architecture](docs/architecture.png)
 

@@ -294,7 +294,7 @@ class SubscriberAgent:
             [("deliver_event", "Receive event", "Receives fleet events delivered by the PubSub broker"),
              ("status", "Status", "Reports subscriptions and memory size")])
         a2a.serve_in_background(HOST, self.port, card, self.handle)
-        for _ in range(40):  # wait until our own server answers before subscribing
+        for _ in range(40):  # wait until this agent's server answers before subscribing
             try:
                 a2a.get_agent_card(self.url, timeout=1)
                 break

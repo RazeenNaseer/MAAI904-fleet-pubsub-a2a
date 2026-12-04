@@ -8,7 +8,7 @@ Every agent in the system uses the same four things from here:
   send_message()     A2A client call: send one data message, get the data reply back
   get_agent_card()   discovery: download another agent's card
 
-Pub/Sub is not part of A2A itself. Our operations (subscribe, publish, ...) are our own
+Pub/Sub is not part of A2A itself. The operations (subscribe, publish, ...) are defined by this project
 and they travel inside the data part of a normal A2A message.
 
 Security: every agent has its own API key (config.AGENT_KEYS). The client puts it in the
@@ -87,7 +87,7 @@ def make_agent_card(name, description, url, skills):
 
 
 class _Executor(AgentExecutor):
-    """Where the A2A protocol meets our own code: read the data part, call handle(), reply."""
+    """Where the A2A protocol meets the agent code: read the data part, call handle(), reply."""
 
     def __init__(self, handle_fn):
         self.handle_fn = handle_fn
