@@ -14,6 +14,7 @@ Each subscriber is an A2A agent that:
        - runs the tools, saves the decision to memory and publishes it on fleet.actions
 """
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -23,6 +24,18 @@ from config import ACTIONS_TOPIC, AGENT_KEYS, AGENTS, BROKER_ID, BROKER_URL, DAT
 from common import a2a, fleet_tools
 from common.llm import ask_llm_json, mode_label
 from common.log import say
+
+# How each tool reads in a decision, so an action is always a proper sentence.
+TOOL_PHRASES = {
+    "book_workshop": "book a workshop slot",
+    "ground_vehicle": "take the vehicle off the road",
+    "send_roadside_assistance": "send roadside assistance",
+    "contact_driver": "call the driver",
+    "find_fuel_station": "send the driver to the nearest fuel station",
+    "arrange_replacement": "send a replacement vehicle",
+    "flag_trip_for_review": "flag the trip for a safety review",
+    "send_sms": "send the renter an SMS",
+}
 
 
 class SubscriberAgent:
@@ -142,7 +155,8 @@ class SubscriberAgent:
             "You get one telematics event, what the back office knows about the vehicle and its rental, "
             "and your memory of earlier events for the same vehicle. Decide ONE concrete action that is your "
             "job and call the tools you need to carry it out. Your tools:\n%s\n"
-            "Write the action as a short plain sentence starting with a verb, without underscores. "
+            "The action is a short plain sentence starting with a verb, for example 'Call the driver and "
+            "flag the trip for a safety review'. It is NOT a tool name and has no underscores. "
             "If the event is not your job, the action is 'No action needed', tool_calls is empty and the "
             "message says why. If memory shows the same kind of event for this vehicle before, say so and "
             "escalate. Reply only with JSON: {\"action\": \"...\", \"message\": \"one or two sentences "
@@ -197,6 +211,20 @@ class SubscriberAgent:
                     self.log("  guardrail: added required tool %s" % tool, "grey")
                     if "guardrail" not in decision["decided_by"]:
                         decision["decided_by"] += " + guardrail"
+        # The action text must match what is actually done: if the LLM wrote a bare tool name, or
+        # said 'no action' while tools are being run, describe the tool calls in a sentence instead.
+        action = decision["action"].strip()
+        tool_like = bool(re.fullmatch(r"[A-Za-z_]+", action)) or "_" in action
+        if decision["tool_calls"] and (tool_like or "no action" in action.lower()):
+            phrases = []
+            for c in decision["tool_calls"]:
+                ph = TOOL_PHRASES.get(c["tool"], c["tool"].replace("_", " "))
+                if ph not in phrases:
+                    phrases.append(ph)
+            text = phrases[0] if len(phrases) == 1 else ", ".join(phrases[:-1]) + " and " + phrases[-1]
+            decision["action"] = text[0].upper() + text[1:]
+        elif tool_like:
+            decision["action"] = action.replace("_", " ").capitalize()
         return decision
 
     def publish_action(self, event, severity, decision):
