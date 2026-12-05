@@ -6,6 +6,7 @@ Every agent in the system uses the same four things from here:
   make_agent_card()  the agent's public card, served at /.well-known/agent-card.json
   serve()            starts an A2A server (JSON-RPC over HTTP) around a handle(data) function
   send_message()     A2A client call: send one data message, get the data reply back
+                     (connections are kept open and reused between calls)
   get_agent_card()   discovery: download another agent's card
 
 Pub/Sub is not part of A2A itself. The operations (subscribe, publish, ...) are defined by this project
@@ -132,8 +133,25 @@ def serve_in_background(host, port, card, handle_fn):
 
 
 # --------------------------------------------------------------------------- client side
+# One event loop runs in a background thread for the whole process, and the HTTP connections and
+# A2A clients are kept and reused between calls. Opening a new HTTP client for every message was
+# the slowest part of a call, most of all on Windows, where it set the limit on throughput.
 _cards = {}
 _cards_lock = threading.Lock()
+_loop = None
+_loop_lock = threading.Lock()
+_http = {}        # api_key -> httpx.AsyncClient   (only touched from the loop thread)
+_clients = {}     # (url, api_key) -> A2A client  (only touched from the loop thread)
+
+
+def _get_loop():
+    global _loop
+    with _loop_lock:
+        if _loop is None:
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, name="a2a-client", daemon=True).start()
+            _loop = loop
+        return _loop
 
 
 def get_agent_card(url, timeout=5):
@@ -143,35 +161,52 @@ def get_agent_card(url, timeout=5):
     return r.json()
 
 
-async def _send(url, data, api_key, timeout):
-    headers = {API_KEY_HEADER: api_key} if api_key else {}
-    async with httpx.AsyncClient(timeout=timeout, headers=headers) as http:
+async def _client_for(url, api_key):
+    client = _clients.get((url, api_key))
+    if client is not None:
+        return client
+    http = _http.get(api_key)
+    if http is None:
+        headers = {API_KEY_HEADER: api_key} if api_key else {}
+        http = httpx.AsyncClient(timeout=120, headers=headers)
+        _http[api_key] = http
+    with _cards_lock:
+        card = _cards.get(url)
+    if card is None:  # discovery once per agent; the card is cached after that
+        card = await A2ACardResolver(http, url).get_agent_card()
         with _cards_lock:
-            card = _cards.get(url)
-        if card is None:  # discovery once per agent; the card is cached after that
-            card = await A2ACardResolver(http, url).get_agent_card()
-            with _cards_lock:
-                _cards[url] = card
-        client = await create_client(card, ClientConfig(streaming=False, httpx_client=http))
-        try:
-            request = SendMessageRequest(message=new_data_message(data, role=Role.ROLE_USER))
-            reply = None
-            async for response in client.send_message(request):
-                if response.HasField("message"):
-                    reply = _data_of(response.message)
-            return reply
-        finally:
-            await client.close()
+            _cards[url] = card
+    client = await create_client(card, ClientConfig(streaming=False, httpx_client=http))
+    _clients[(url, api_key)] = client
+    return client
+
+
+async def _send(url, data, api_key, timeout):
+    async def call():
+        client = await _client_for(url, api_key)
+        request = SendMessageRequest(message=new_data_message(data, role=Role.ROLE_USER))
+        reply = None
+        async for response in client.send_message(request):
+            if response.HasField("message"):
+                reply = _data_of(response.message)
+        return reply
+    try:
+        return await asyncio.wait_for(call(), timeout)
+    except BaseException:
+        _clients.pop((url, api_key), None)   # the agent may have restarted; connect again next time
+        with _cards_lock:
+            _cards.pop(url, None)
+        raise
 
 
 def send_message(url, data, api_key="", timeout=15):
     """A2A client: send `data` as a data part to the agent at `url` and return its data reply."""
+    future = asyncio.run_coroutine_threadsafe(_send(url.rstrip("/"), data, api_key, timeout), _get_loop())
     try:
-        reply = asyncio.run(_send(url.rstrip("/"), data, api_key, timeout))
+        reply = future.result(timeout + 5)
     except Exception as exc:
-        with _cards_lock:          # the agent may have restarted; fetch its card again next time
-            _cards.pop(url.rstrip("/"), None)
-        raise A2AError("%s: %s" % (type(exc).__name__, exc)) from exc
+        future.cancel()
+        raise A2AError("%s: %s" % (type(exc).__name__, exc) if str(exc) else type(exc).__name__) from exc
     if reply is None:
         raise A2AError("the agent sent an empty reply")
     return reply

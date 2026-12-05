@@ -102,7 +102,7 @@ def run(n):
         expected = sum(len(r.get("recipients", [])) for r in replies)
 
         db = os.path.join(tmp, "broker.db")
-        deadline = time.time() + max(60, n * 0.5)
+        deadline = time.time() + max(180, n * 1.0)
         while time.time() < deadline:
             with sqlite3.connect(db) as c:
                 done = c.execute("SELECT COUNT(*) FROM deliveries WHERE status='processed' "

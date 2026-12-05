@@ -48,6 +48,10 @@ db_lock = threading.Lock()
 publish_lock = threading.Lock()
 conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
 conn.row_factory = sqlite3.Row
+# WAL lets readers (the dashboard, the tests) work while the broker writes, and NORMAL sync
+# avoids a full disk flush on every commit, which was slow on Windows.
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA synchronous=NORMAL")
 
 
 def log(text, color="broker"):

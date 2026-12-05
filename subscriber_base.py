@@ -69,6 +69,8 @@ class SubscriberAgent:
         self.inbox = queue.Queue()
         self.failed_once = set()                    # only used by the fault-injection test
         self.db = sqlite3.connect(str(DATA_DIR / ("%s_memory.db" % agent_id)), check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("""CREATE TABLE IF NOT EXISTS memory (
             event_id TEXT PRIMARY KEY, vehicle_id TEXT, event_type TEXT, severity TEXT,
             action TEXT, message TEXT, decided_by TEXT, ts TEXT,
