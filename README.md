@@ -112,7 +112,7 @@ tests/                 automatic test and the unauthorised-agent check
 tools/capture_demo.py  one-command recorded run
 tools/load_test.py     scalability test (10 / 100 / 1,000 events)
 tools/compare_llm_rules.py  LLM decisions compared with rules-only decisions
-docs/                  architecture diagram, screenshots, demo video
+docs/                  architecture diagram, screenshots (also as screenshots.pdf), demo video
 data/                  SQLite databases and logs (made at run time, not committed)
 ```
 
