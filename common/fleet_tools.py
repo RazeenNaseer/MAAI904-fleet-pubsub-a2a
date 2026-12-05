@@ -11,6 +11,7 @@ written to the tool_log table so the dashboard can show what each agent actually
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta
 
 from config import FLEET_DB
@@ -60,10 +61,23 @@ TOOLS_BY_AGENT = {
 }
 
 
+_wal_on = False
+
+
 def _conn():
+    global _wal_on
     conn = sqlite3.connect(str(FLEET_DB), timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if not _wal_on:
+        # All three agents share this file and start at the same moment. Switching it to WAL needs a short
+        # exclusive lock, so try again for a few seconds; WAL only makes writes faster, so carry on without it.
+        for _ in range(50):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _wal_on = True
+                break
+            except sqlite3.OperationalError:
+                time.sleep(0.1)
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
