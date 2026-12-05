@@ -7,13 +7,17 @@ Each subscriber is an A2A agent that:
   3. asks the broker to replay anything it missed while it was offline
   4. for every delivered event:
        - checks the delivery really came from the broker (broker API key)
-       - skips duplicates and notices events that arrive out of order
+       - skips duplicates and puts the event in its inbox
+  5. one worker takes events from the inbox one at a time, in the order they arrived, so two
+     events for the same vehicle are never handled at the same time. For each event it:
        - reads its memory of that vehicle and looks the vehicle and rental up (lookup tools)
        - asks the LLM (or its rules) what to do, and which of its tools to call
        - action guardrail: rules check the LLM's plan and add any tool call it must not skip
        - runs the tools, saves the decision to memory and publishes it on fleet.actions
 """
 import json
+import os
+import queue
 import re
 import sqlite3
 import threading
@@ -62,11 +66,20 @@ class SubscriberAgent:
         self.tools = fleet_tools.TOOLS_BY_AGENT[agent_id]
         self.lock = threading.Lock()
         self.last_seq = 0
+        self.inbox = queue.Queue()
+        self.failed_once = set()                    # only used by the fault-injection test
         self.db = sqlite3.connect(str(DATA_DIR / ("%s_memory.db" % agent_id)), check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS memory (
             event_id TEXT PRIMARY KEY, vehicle_id TEXT, event_type TEXT, severity TEXT,
-            action TEXT, message TEXT, decided_by TEXT, ts TEXT)""")
+            action TEXT, message TEXT, decided_by TEXT, ts TEXT,
+            seq INTEGER, processed_at REAL, history_count INTEGER)""")
+        # Events that were reserved but never finished (the agent stopped half-way) are forgotten,
+        # so that the broker's replay can deliver them again.
+        cur = self.db.execute("DELETE FROM memory WHERE action IS NULL")
         self.db.commit()
+        if cur.rowcount:
+            self.log("forgot %d unfinished event(s) from last time; replay will bring them back" % cur.rowcount,
+                     "grey")
         fleet_tools.init_backoffice()
 
     def log(self, text, color=None):
@@ -84,20 +97,32 @@ class SubscriberAgent:
             except sqlite3.IntegrityError:
                 return True
 
+    def forget_unfinished(self, event_id):
+        with self.lock:
+            self.db.execute("DELETE FROM memory WHERE event_id = ? AND action IS NULL", (event_id,))
+            self.db.commit()
+
+    def stored_decision(self, event_id):
+        with self.lock:
+            row = self.db.execute("SELECT vehicle_id, severity, action, message, decided_by FROM memory "
+                                  "WHERE event_id = ? AND action IS NOT NULL", (event_id,)).fetchone()
+        return row
+
     def vehicle_history(self, vehicle_id, exclude_event):
         with self.lock:
             rows = self.db.execute(
                 "SELECT event_type, severity, action, ts FROM memory WHERE vehicle_id = ? AND event_id != ? "
-                "AND action IS NOT NULL ORDER BY ts DESC LIMIT 5", (vehicle_id, exclude_event)).fetchall()
+                "AND action IS NOT NULL ORDER BY processed_at DESC LIMIT 5", (vehicle_id, exclude_event)).fetchall()
         return [{"event_type": r[0], "severity": r[1], "action": r[2], "time": r[3]} for r in rows]
 
-    def remember(self, event, severity, decision):
+    def remember(self, event, severity, decision, seq, history_count):
         with self.lock:
             self.db.execute(
-                "UPDATE memory SET vehicle_id=?, event_type=?, severity=?, action=?, message=?, decided_by=? "
-                "WHERE event_id=?",
+                "UPDATE memory SET vehicle_id=?, event_type=?, severity=?, action=?, message=?, decided_by=?, "
+                "seq=?, processed_at=?, history_count=? WHERE event_id=?",
                 (event.get("vehicle_id"), event.get("event_type"), severity, decision["action"],
-                 decision.get("message", ""), decision["decided_by"], event["event_id"]))
+                 decision.get("message", ""), decision["decided_by"], seq, time.time(), history_count,
+                 event["event_id"]))
             self.db.commit()
 
     # ----------------------------------------------------------------- A2A handler
@@ -110,7 +135,15 @@ class SubscriberAgent:
             event = data.get("event") or {}
             event_id = event.get("event_id", "?")
             if self.already_seen(event_id):
-                self.log("duplicate %s skipped (already handled)" % event_id, "grey")
+                done = self.stored_decision(event_id)
+                if done:
+                    # Already finished, but the broker never saw the decision (it was lost on the way):
+                    # publish the stored decision again instead of doing the work twice.
+                    self.log("duplicate %s: already handled, sending the stored decision again" % event_id, "grey")
+                    threading.Thread(target=self.publish_action, daemon=True, args=(
+                        event, done[1], {"action": done[2], "message": done[3], "decided_by": done[4]})).start()
+                else:
+                    self.log("duplicate %s skipped (already in the inbox)" % event_id, "grey")
                 return {"status": "duplicate_ignored"}
             seq = int(data.get("seq") or 0)
             with self.lock:
@@ -118,8 +151,9 @@ class SubscriberAgent:
                 self.last_seq = max(self.last_seq, seq)
             if late and not data.get("replayed"):
                 self.log("note: %s (seq %d) arrived after a newer event" % (event_id, seq), "grey")
-            # Acknowledge at once and think in the background, so the broker is never kept waiting.
-            threading.Thread(target=self.safe_process, args=(data,), daemon=True).start()
+            # Acknowledge at once so the broker is never kept waiting; the worker handles the inbox
+            # in order. The broker only counts the event as finished when the decision arrives.
+            self.inbox.put(data)
             return {"status": "received", "event_id": event_id, "seq": seq}
         if op == "status":
             with self.lock:
@@ -127,15 +161,36 @@ class SubscriberAgent:
             return {"agent": self.name, "topics": self.topics, "events_in_memory": count}
         return {"status": "error", "reason": "unknown operation %s" % op}
 
+    def worker(self):
+        """Handle the inbox one event at a time, in the order the events arrived."""
+        while True:
+            data = self.inbox.get()
+            try:
+                self.safe_process(data)
+            finally:
+                self.inbox.task_done()
+
     def safe_process(self, data):
+        event_id = (data.get("event") or {}).get("event_id")
         try:
             self.process(data)
         except Exception as exc:  # one bad event must not stop the agent
-            self.log("could not finish %s: %s" % ((data.get("event") or {}).get("event_id"), exc), "error")
+            self.log("could not finish %s: %s" % (event_id, exc), "error")
+            # Undo the reservation and tell the broker, so the event is delivered again.
+            self.forget_unfinished(event_id)
+            try:
+                a2a.send_message(BROKER_URL, {"operation": "nack", "agent_id": self.agent_id, "event_id": event_id,
+                                              "reason": str(exc)[:200]}, api_key=self.key)
+            except Exception as nack_exc:
+                self.log("could not report the failure to the broker: %s" % nack_exc, "error")
 
     def process(self, data):
         event, severity = data["event"], data.get("severity", "low")
         vehicle = event.get("vehicle_id", "?")
+        if (os.environ.get("FLEET_FAULT_INJECTION") == "1" and event.get("simulate_failure")
+                and event.get("event_id") not in self.failed_once):
+            self.failed_once.add(event.get("event_id"))  # test only: fail the first attempt on purpose
+            raise RuntimeError("simulated crash while handling the event")
         tag = " (replayed)" if data.get("replayed") else ""
         self.log("received %s %s for %s via %s, severity %s, seq %s%s" % (
             event.get("event_id"), event.get("event_type"), vehicle,
@@ -150,14 +205,18 @@ class SubscriberAgent:
         self.log("  DECISION (%s): %s" % (decision["decided_by"], decision["action"]))
         results = []
         for call in decision.get("tool_calls", []):
-            result = fleet_tools.run_tool(self.agent_id, event, call["tool"], call.get("args"))
+            ok, args = fleet_tools.validate_call(self.agent_id, call["tool"], call.get("args"), severity)
+            if not ok:
+                self.log("  tool call rejected: %s" % args, "grey")
+                continue
+            result = fleet_tools.run_tool(self.agent_id, event, call["tool"], args)
             if result is not None:
                 results.append({"tool": call["tool"], "result": result})
                 self.log("  tool %s -> %s" % (call["tool"], result))
         decision["tool_results"] = results
         if decision.get("message"):
             self.log("  message: %s" % decision["message"])
-        self.remember(event, severity, decision)
+        self.remember(event, severity, decision, int(data.get("seq") or 0), len(history))
         self.publish_action(event, severity, decision)
 
     # ----------------------------------------------------------------- deciding
@@ -182,7 +241,7 @@ class SubscriberAgent:
         if answer and answer.get("action"):
             decision = {"action": str(answer["action"]), "message": str(answer.get("message", "")),
                         "priority": str(answer.get("priority", severity)), "decided_by": "groq",
-                        "tool_calls": self._clean_calls(answer.get("tool_calls"))}
+                        "tool_calls": self._clean_calls(answer.get("tool_calls"), severity)}
             problem = self.check_action(event, severity, decision["action"])
             if problem:
                 self.log("  action check: LLM said '%s' (%s); using rules instead" % (decision["action"], problem),
@@ -195,12 +254,18 @@ class SubscriberAgent:
         decision.setdefault("tool_calls", [])
         return self.enforce_required_tools(event, severity, history, decision)
 
-    def _clean_calls(self, calls):
-        """Keep only well-formed calls to tools this agent is allowed to use."""
+    def _clean_calls(self, calls, severity):
+        """Keep only tool calls that pass validation: this agent's tools, known arguments, sensible
+        values, and safety-critical tools only for events serious enough to need them."""
         out = []
         for c in calls if isinstance(calls, list) else []:
-            if isinstance(c, dict) and c.get("tool") in self.tools:
-                out.append({"tool": c["tool"], "args": c.get("args") if isinstance(c.get("args"), dict) else {}})
+            if not isinstance(c, dict):
+                continue
+            ok, result = fleet_tools.validate_call(self.agent_id, c.get("tool"), c.get("args"), severity)
+            if ok:
+                out.append({"tool": c["tool"], "args": result})
+            else:
+                self.log("  tool call rejected: %s" % result, "grey")
         return out
 
     def check_action(self, event, severity, action):
@@ -293,6 +358,7 @@ class SubscriberAgent:
             self.name, self.role, self.url,
             [("deliver_event", "Receive event", "Receives fleet events delivered by the PubSub broker"),
              ("status", "Status", "Reports subscriptions and memory size")])
+        threading.Thread(target=self.worker, daemon=True).start()
         a2a.serve_in_background(HOST, self.port, card, self.handle)
         for _ in range(40):  # wait until this agent's server answers before subscribing
             try:

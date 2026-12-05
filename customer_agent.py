@@ -21,7 +21,9 @@ def required_tools(event, severity, history, decision):
     """Every high-severity event must end with an SMS to the renter."""
     if severity != "high":
         return []
-    text = (decision or {}).get("message") or default_text(event)
+    text = (decision or {}).get("message") or ""
+    if not 10 <= len(text) <= 320:  # the SMS tool only accepts 10-320 characters
+        text = default_text(event)
     return [("send_sms", {"text": text})]
 
 

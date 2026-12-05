@@ -9,13 +9,17 @@ normal A2A messages whose data part says which operation they want:
     publish          {operation, agent_id, topic, event}
     list_subscribers {operation, topic}
     list_topics      {operation}
-    replay           {operation, agent_id}   -> re-deliver events this agent missed
+    replay           {operation, agent_id}   -> re-deliver events this agent missed or did not finish
+    nack             {operation, agent_id, event_id, reason} -> the agent could not finish an event
 
 Extra features:
     * Agent keys           - every request must carry the key of the agent_id it claims to be
     * SQLite event log    - every event is stored, so late or restarted agents can catch up
     * Ordering             - each event gets a sequence number, and each subscriber has its own
                              delivery queue, so it receives events in the order they were published
+    * Acknowledgement     - a delivery is 'delivered' when the agent has it and only 'processed'
+                             when the agent publishes its decision; a nack sends it again
+    * Input validation     - malformed or wrongly routed events are rejected
     * Duplicate protection - an event_id that was already published is ignored
     * Access control       - SUBSCRIBE_ACL and PUBLISH_ACL in config.py
     * Smart routing        - the broker rates each event's severity (LLM or rules) and
@@ -41,6 +45,7 @@ from common.log import say
 NAME = "Broker"
 DB_PATH = DATA_DIR / "broker.db"
 db_lock = threading.Lock()
+publish_lock = threading.Lock()
 conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
 conn.row_factory = sqlite3.Row
 
@@ -55,13 +60,13 @@ def init_db():
             CREATE TABLE IF NOT EXISTS events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE, topic TEXT, publisher TEXT, severity TEXT,
                 severity_reason TEXT, severity_source TEXT, routed_topics TEXT,
-                payload TEXT, received_at TEXT);
+                payload TEXT, received_at TEXT, published_ts REAL);
             CREATE TABLE IF NOT EXISTS subscriptions (
                 agent_id TEXT, topic TEXT, callback_url TEXT, created_at TEXT,
                 PRIMARY KEY (agent_id, topic));
             CREATE TABLE IF NOT EXISTS deliveries (
                 event_id TEXT, agent_id TEXT, status TEXT, attempts INTEGER, updated_at TEXT,
-                PRIMARY KEY (event_id, agent_id));
+                processed_ts REAL, PRIMARY KEY (event_id, agent_id));
             CREATE TABLE IF NOT EXISTS audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, kind TEXT, detail TEXT);
         """)
@@ -190,13 +195,53 @@ def op_list_topics(_data):
     return {"topics": TOPICS}
 
 
+# Which event types belong on which topic, and which numeric reading each type must carry.
+EVENT_TYPES = {
+    "SERVICE_DUE": ("fleet.maintenance", "km_overdue"),
+    "ENGINE_WARNING": ("fleet.maintenance", "engine_temp_c"),
+    "LOW_TYRE_PRESSURE": ("fleet.maintenance", "tyre_pressure_psi"),
+    "OVERSPEED": ("fleet.safety", "speed_kmh"),
+    "HARSH_BRAKING": ("fleet.safety", None),
+    "LOW_FUEL": ("fleet.fuel", "fuel_percent"),
+}
+
+
+def validate_event(topic, event):
+    """Reject malformed events before they reach any agent. Returns a reason, or None if valid."""
+    if not isinstance(event, dict):
+        return "the event must be a JSON object"
+    event_id = event.get("event_id")
+    if not isinstance(event_id, str) or not event_id or len(event_id) > 64:
+        return "event_id must be a text of 1-64 characters"
+    if topic == ACTIONS_TOPIC:
+        return None if event.get("in_reply_to") else "a decision must say which event it answers (in_reply_to)"
+    etype = event.get("event_type")
+    if etype not in EVENT_TYPES:
+        return "unknown event_type %r" % (etype,)
+    expected_topic, reading = EVENT_TYPES[etype]
+    if topic != expected_topic:
+        return "%s events belong on %s, not %s" % (etype, expected_topic, topic)
+    if not isinstance(event.get("vehicle_id"), str) or not event.get("vehicle_id"):
+        return "vehicle_id is missing"
+    if reading:
+        value = event.get(reading)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value > 100000:
+            return "%s must be a number between 0 and 100000" % reading
+    if etype == "OVERSPEED" and not isinstance(event.get("speed_limit_kmh"), (int, float)):
+        return "speed_limit_kmh must be a number"
+    return None
+
+
 def op_publish(data):
     publisher, topic, event = data.get("agent_id"), data.get("topic"), data.get("event") or {}
-    event_id = event.get("event_id")
     if topic not in TOPICS:
         return {"status": "error", "reason": "unknown topic %s" % topic}
-    if not event_id:
-        return {"status": "error", "reason": "event must have an event_id"}
+    problem = validate_event(topic, event)
+    if problem:
+        log("INVALID event from %s rejected: %s" % (publisher, problem), "error")
+        audit("INVALID", "%s: %s" % (publisher, problem))
+        return {"status": "invalid", "reason": problem}
+    event_id = event.get("event_id")
     allowed = PUBLISH_ACL.get(topic)
     if allowed is not None and publisher not in allowed:
         log("ACCESS DENIED: %s tried to publish to %s" % (publisher, topic), "error")
@@ -215,23 +260,35 @@ def op_publish(data):
     if severity == "high" and topic != ACTIONS_TOPIC:
         routed.append(PRIORITY_TOPIC)
 
-    with db_lock:
-        cur = conn.execute("INSERT INTO events (event_id, topic, publisher, severity, severity_reason, "
-                           "severity_source, routed_topics, payload, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           (event_id, topic, publisher, severity, reason, source,
-                            json.dumps(routed), json.dumps(event), ts()))
-        seq = cur.lastrowid
-        conn.commit()
+    # Numbering and queueing happen under one lock, so with many publishers at once the events
+    # still go into every subscriber's queue in the same order as their sequence numbers.
+    with publish_lock:
+        try:
+            with db_lock:
+                cur = conn.execute("INSERT INTO events (event_id, topic, publisher, severity, severity_reason, "
+                                   "severity_source, routed_topics, payload, received_at, published_ts) "
+                                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                   (event_id, topic, publisher, severity, reason, source,
+                                    json.dumps(routed), json.dumps(event), ts(), time.time()))
+                seq = cur.lastrowid
+                conn.commit()
+        except sqlite3.IntegrityError:  # the same event arrived twice at the same moment
+            audit("DUPLICATE", "%s from %s ignored" % (event_id, publisher))
+            return {"status": "duplicate_ignored", "event_id": event_id}
+        recipients = deliver_to_subscribers(event_id, routed, publisher)
 
     if topic == ACTIONS_TOPIC:
+        # A published decision is the agent's proof that it finished the event: mark it processed.
+        with db_lock:
+            conn.execute("UPDATE deliveries SET status='processed', processed_ts=?, updated_at=? "
+                         "WHERE event_id=? AND agent_id=?", (time.time(), ts(), event.get("in_reply_to"), publisher))
+            conn.commit()
         log("action from %s stored: %s" % (publisher, event.get("action", "")), "grey")
     else:
         log("published %s (seq %d) on %s | severity %s (%s: %s)" % (event_id, seq, topic, severity.upper(),
                                                                    source, reason))
         if PRIORITY_TOPIC in routed:
             log("SMART ROUTING: %s copied to %s" % (event_id, PRIORITY_TOPIC))
-
-    recipients = deliver_to_subscribers(event_id, routed, publisher)
     return {"status": "published", "event_id": event_id, "seq": seq, "severity": severity,
             "severity_reason": reason, "routed_to": routed, "recipients": recipients}
 
@@ -272,7 +329,8 @@ def enqueue(agent_id, event_id, url, matched, replayed=False):
             queues[agent_id] = queue.Queue()
             threading.Thread(target=_worker, args=(agent_id,), daemon=True).start()
     with db_lock:
-        conn.execute("INSERT OR REPLACE INTO deliveries VALUES (?, ?, 'pending', 0, ?)", (event_id, agent_id, ts()))
+        conn.execute("INSERT OR REPLACE INTO deliveries (event_id, agent_id, status, attempts, updated_at) "
+                     "VALUES (?, ?, 'pending', 0, ?)", (event_id, agent_id, ts()))
         conn.commit()
     queues[agent_id].put((event_id, url, matched, replayed))
 
@@ -302,9 +360,10 @@ def deliver(event_id, agent_id, url, matched_topics, replayed=False):
     for attempt in range(1, DELIVERY_ATTEMPTS + 1):
         try:
             a2a.send_message(url, payload, api_key=AGENT_KEYS[BROKER_ID], timeout=10)
-            with db_lock:
+            with db_lock:  # 'delivered' = the agent has it; 'processed' comes when it publishes its decision
                 conn.execute("UPDATE deliveries SET status='delivered', attempts=?, updated_at=? "
-                             "WHERE event_id=? AND agent_id=?", (attempt, ts(), event_id, agent_id))
+                             "WHERE event_id=? AND agent_id=? AND status != 'processed'",
+                             (attempt, ts(), event_id, agent_id))
                 conn.commit()
             if row["topic"] != ACTIONS_TOPIC:
                 log("  -> delivered %s to %s%s" % (event_id, agent_id, " (replay)" if replayed else ""))
@@ -325,8 +384,10 @@ def op_replay(data):
     with db_lock:
         subs = conn.execute("SELECT topic, callback_url FROM subscriptions WHERE agent_id = ?", (agent_id,)).fetchall()
         events = conn.execute("SELECT event_id, routed_topics, publisher FROM events ORDER BY seq").fetchall()
+        # Only events the agent finished (decision published) count as done. Anything it never got,
+        # or got but did not finish (it crashed or went offline mid-way), is sent again.
         done = {r["event_id"] for r in conn.execute(
-            "SELECT event_id FROM deliveries WHERE agent_id = ? AND status = 'delivered'", (agent_id,))}
+            "SELECT event_id FROM deliveries WHERE agent_id = ? AND status = 'processed'", (agent_id,))}
     if not subs:
         return {"status": "error", "reason": "agent has no subscriptions"}
     my_topics = {s["topic"] for s in subs}
@@ -345,6 +406,36 @@ def op_replay(data):
     return {"status": "ok", "replaying": len(missed)}
 
 
+nack_counts = {}
+
+
+def op_nack(data):
+    """A subscriber could not finish an event. Mark it failed and send it again (twice at most)."""
+    agent_id, event_id = data.get("agent_id"), data.get("event_id")
+    with db_lock:
+        row = conn.execute("SELECT d.status, s.callback_url FROM deliveries d JOIN subscriptions s "
+                           "ON s.agent_id = d.agent_id WHERE d.event_id = ? AND d.agent_id = ? LIMIT 1",
+                           (event_id, agent_id)).fetchone()
+        conn.execute("UPDATE deliveries SET status='failed', updated_at=? WHERE event_id=? AND agent_id=?",
+                     (ts(), event_id, agent_id))
+        conn.commit()
+    if not row:
+        return {"status": "error", "reason": "no delivery of %s to %s" % (event_id, agent_id)}
+    key = (event_id, agent_id)
+    nack_counts[key] = nack_counts.get(key, 0) + 1
+    log("PROCESSING FAILED: %s could not finish %s (%s)" % (agent_id, event_id, data.get("reason", "")), "error")
+    audit("PROCESSING_FAILED", "%s could not finish %s" % (agent_id, event_id))
+    if nack_counts[key] > 2:
+        return {"status": "failed", "redelivering": False}
+    with db_lock:
+        ev = conn.execute("SELECT routed_topics FROM events WHERE event_id = ?", (event_id,)).fetchone()
+        mine = {r["topic"] for r in conn.execute("SELECT topic FROM subscriptions WHERE agent_id = ?", (agent_id,))}
+    matched = sorted(mine & set(json.loads(ev["routed_topics"])))
+    threading.Timer(1.0, enqueue, args=(agent_id, event_id, row["callback_url"], matched, True)).start()
+    log("  -> %s will be delivered to %s again" % (event_id, agent_id))
+    return {"status": "failed", "redelivering": True}
+
+
 OPERATIONS = {
     "subscribe": op_subscribe,
     "unsubscribe": op_unsubscribe,
@@ -352,10 +443,11 @@ OPERATIONS = {
     "list_subscribers": op_list_subscribers,
     "list_topics": op_list_topics,
     "replay": op_replay,
+    "nack": op_nack,
 }
 
 
-PROTECTED = {"subscribe", "unsubscribe", "publish", "replay"}
+PROTECTED = {"subscribe", "unsubscribe", "publish", "replay", "nack"}
 
 
 def handle(data, caller_key=""):
@@ -442,7 +534,8 @@ CARD = a2a.make_agent_card(
         ("unsubscribe", "Unsubscribe", "Remove a subscription"),
         ("publish", "Publish", "Publish an event to a topic; the broker delivers it to all subscribers"),
         ("list_subscribers", "List subscribers", "List the agents subscribed to a topic"),
-        ("replay", "Replay", "Re-deliver events an agent missed while it was offline"),
+        ("replay", "Replay", "Re-deliver events an agent missed or did not finish"),
+        ("nack", "Report failure", "A subscriber reports it could not finish an event, so it is delivered again"),
     ],
 )
 

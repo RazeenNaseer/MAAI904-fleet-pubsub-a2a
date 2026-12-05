@@ -5,9 +5,10 @@ One-command demo run that records everything for the screenshots and the report.
 
 It (1) starts the broker and the 3 subscribers, (2) publishes sample events 1-8,
 (3) runs the unauthorised-agent check, (4) stops the Customer Agent, publishes event 9,
-restarts it to show replay, (5) stops everything, then (6) runs the automatic test.
+restarts it to show replay, (5) stops everything, (6) compares the LLM's decisions with the
+rules, (7) runs the automatic test and (8) runs the scalability test with 10, 100 and 1,000 events.
 All output is saved in data/logs/ and the events stay in data/broker.db.
-Takes about 3 minutes with the Groq LLM. Keep this window open until it says DONE.
+Takes about 8-10 minutes with the Groq LLM. Keep this window open until it says DONE.
 The screenshots in docs/screenshots were taken from this run's terminals, logs and dashboard.
 """
 import os
@@ -104,9 +105,18 @@ def main():
         stop(name)
     time.sleep(2)
 
-    step("Running the automatic test with the LLM (about 1-2 minutes)")
+    step("Comparing the LLM's decisions with what the rules alone would have done")
+    run_to_log(["tools/compare_llm_rules.py"], "llm_vs_rules.log")
+    print("    saved in data/logs/llm_vs_rules.log")
+
+    step("Running the automatic test with the LLM (about 2-4 minutes)")
     run_to_log(["tests/test_system.py", "--llm"], "test_results.log")
-    print((LOGS / "test_results.log").read_text().strip().splitlines()[-1])
+    print("    " + (LOGS / "test_results.log").read_text().strip().splitlines()[-1])
+
+    step("Scalability test with 10, 100 and 1,000 events (built-in rules, about 2 minutes)")
+    run_to_log(["tools/load_test.py"], "load_test.log")
+    for line in (LOGS / "load_test.log").read_text().strip().splitlines()[-6:-2]:
+        print("    " + line)
 
     print("\nDONE. Logs saved in data/logs.")
 

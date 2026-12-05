@@ -114,13 +114,13 @@ async function refresh() {
   st.deliveries.forEach(d => { (delivered[d.event_id] = delivered[d.event_id] || []).push(d); });
   document.getElementById("s-events").textContent = vehicleEvents.length;
   document.getElementById("s-high").textContent = vehicleEvents.filter(e => e.severity === "high").length;
-  document.getElementById("s-deliv").textContent = st.deliveries.filter(d => d.status === "delivered" && !d.event_id.startsWith("ACT-")).length;
+  document.getElementById("s-deliv").textContent = st.deliveries.filter(d => (d.status === "delivered" || d.status === "processed") && !d.event_id.startsWith("ACT-")).length;
   document.getElementById("s-actions").textContent = actions.length;
   document.getElementById("s-blocked").textContent = st.audit.filter(a => a.kind === "DENIED" || a.kind === "DUPLICATE").length;
 
   document.getElementById("events").innerHTML = vehicleEvents.map(e => {
     const p = JSON.parse(e.payload);
-    const d = (delivered[e.event_id] || []).map(x => esc(x.agent_id.replace("_agent","")) + (x.status === "delivered" ? " &#10003;" : " (" + esc(x.status) + ")")).join("<br>");
+    const d = (delivered[e.event_id] || []).map(x => esc(x.agent_id.replace("_agent","")) + (x.status === "processed" ? " &#10003;" : x.status === "delivered" ? " &hellip; thinking" : " (" + esc(x.status) + ")")).join("<br>");
     return `<tr><td class="muted">${esc(e.seq)}</td><td class="muted">${esc(e.received_at.slice(11))}</td>
       <td><b>${esc(e.event_id)}</b><br><span class="muted">${esc(p.event_type)}</span></td>
       <td>${esc(p.vehicle_id)}</td>

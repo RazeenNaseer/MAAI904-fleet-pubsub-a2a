@@ -213,3 +213,51 @@ def recent_tool_calls(limit=60):
         return [dict(r) for r in rows]
     except sqlite3.Error:
         return []
+
+
+# --------------------------------------------------------------------------- tool-call validation
+# Which arguments each tool accepts (anything else is dropped) and the longest text allowed.
+TOOL_ARGS = {
+    "book_workshop": {"urgency": 10},
+    "ground_vehicle": {"reason": 150},
+    "send_roadside_assistance": {"issue": 150},
+    "contact_driver": {"note": 200},
+    "find_fuel_station": {},
+    "arrange_replacement": {},
+    "flag_trip_for_review": {"reason": 150},
+    "send_sms": {"text": 320},
+}
+# Actions that take a car off the road or send out people and cars are only allowed when the
+# event really is serious, whatever the LLM asks for.
+MIN_SEVERITY = {"ground_vehicle": "high", "arrange_replacement": "high", "send_roadside_assistance": "medium"}
+_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def validate_call(agent_id, name, args, severity):
+    """Check one tool call before it runs. Returns (True, cleaned_args) or (False, reason)."""
+    if name not in TOOLS_BY_AGENT.get(agent_id, {}):
+        return False, "%s is not one of this agent's tools" % name
+    need = MIN_SEVERITY.get(name)
+    if need and _RANK.get(severity, 0) < _RANK[need]:
+        return False, "%s needs a %s severity event, this one is %s" % (name, need.upper(), severity.upper())
+    args = args if isinstance(args, dict) else {}
+    clean = {}
+    for key, max_len in TOOL_ARGS[name].items():
+        value = args.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            return False, "argument %s must be text" % key
+        clean[key] = value.strip()[:max_len]
+    if name == "book_workshop":
+        urgency = clean.get("urgency", "routine").lower()
+        if urgency not in ("routine", "urgent"):
+            return False, "urgency must be routine or urgent"
+        clean["urgency"] = "urgent" if severity == "high" else urgency  # a HIGH event never gets a routine slot
+    if name == "send_sms":
+        text = clean.get("text", "")
+        if len(text) < 10:
+            return False, "the SMS text is missing or too short"
+        if len(args.get("text", "")) > TOOL_ARGS["send_sms"]["text"]:
+            return False, "the SMS text is longer than 320 characters"
+    return True, clean

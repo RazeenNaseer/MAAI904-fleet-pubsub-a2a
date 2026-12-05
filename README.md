@@ -26,11 +26,15 @@ the subscribe, publish and replay operations are defined by this project and tra
 | Safety floor: rules can raise the LLM's severity but never lower it | `broker_agent.py` `classify`, `rule_severity` |
 | Agent keys: each agent proves who it is with its own API key | `config.py` `AGENT_KEYS`, `broker_agent.py` `check_identity` |
 | Topic access control | `config.py` `SUBSCRIBE_ACL`, `PUBLISH_ACL` |
-| Ordering: sequence numbers and one delivery queue per subscriber | `broker_agent.py` `enqueue`, `_worker` |
+| Ordering: sequence numbers, one delivery queue per subscriber, and one worker per agent that handles its inbox in order | `broker_agent.py` `enqueue`, `_worker`; `subscriber_base.py` `worker` |
+| Acknowledgement: an event only counts as done when the agent publishes its decision | `broker_agent.py` `op_publish` (processed), `op_replay` |
+| Failure recovery: an agent that cannot finish an event reports it (nack) and gets it again | `subscriber_base.py` `safe_process`, `broker_agent.py` `op_nack` |
 | Retries, then replay when an offline agent comes back | `broker_agent.py` `deliver`, `op_replay` |
+| Input validation: malformed or wrongly routed events are rejected | `broker_agent.py` `validate_event` |
 | Duplicate protection | broker `op_publish`, subscriber `already_seen` |
 | Agent tools (workshop booking, grounding a car, SMS, replacement car ...) | `common/fleet_tools.py` |
 | Action guardrail: rules check the LLM's decision and add required tool calls | `subscriber_base.py` `check_action`, `enforce_required_tools` |
+| Tool-call validation: known arguments only, safety-critical tools only for HIGH events | `common/fleet_tools.py` `validate_call` |
 | Memory per vehicle | `subscriber_base.py` (SQLite per agent) |
 | Live dashboard with demo buttons | `dashboard.html`, `broker_agent.py` routes |
 
@@ -74,11 +78,19 @@ Stop everything with Ctrl+C in Terminal 1.
 python3 tests/test_system.py          # built-in rules, about 40 seconds
 python3 tests/test_system.py --llm    # the same checks using your Groq key
 ```
-It runs 18 checks: subscriptions, Agent Card, topic routing, smart routing, duplicates, access
-control, agent keys, fake deliveries, published decisions, memory, tool use, ordering and replay.
+It runs 25 checks: subscriptions, Agent Card, topic routing, smart routing, duplicates, access
+control, agent keys, fake deliveries, input validation, unsubscribe, processing order, memory,
+acknowledgement after processing, recovery from a failed attempt, tool-call validation, published
+decisions, tool use and replay.
+
+```bash
+python3 tools/load_test.py            # scalability: 10, 100 and 1,000 events (about 2 minutes)
+python3 tools/compare_llm_rules.py    # after a run with the LLM: what did the LLM add over the rules?
+```
 
 `python3 tools/capture_demo.py` does one full recorded run (all events, the security check, the
-replay and the test) and saves every agent's output in `data/logs/`.
+replay, the LLM-vs-rules comparison, the test and the scalability test, about 10 minutes with
+Groq) and saves every agent's output in `data/logs/`.
 
 ## Project structure
 ```
@@ -98,6 +110,8 @@ common/log.py          coloured terminal output
 events/sample_events.json   the 9 demo events
 tests/                 automatic test and the unauthorised-agent check
 tools/capture_demo.py  one-command recorded run
+tools/load_test.py     scalability test (10 / 100 / 1,000 events)
+tools/compare_llm_rules.py  LLM decisions compared with rules-only decisions
 docs/                  architecture diagram, screenshots, demo video
 data/                  SQLite databases and logs (made at run time, not committed)
 ```
